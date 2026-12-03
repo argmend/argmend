@@ -254,7 +254,9 @@ pub struct ArgumentPreview {
 /// `[1, 2, 3]` with `complete: false`. That partial value must not be
 /// passed to a tool. An unclosed string has no value and does not panic.
 /// JSON whitespace still counts as complete. A no-break space around
-/// the value does not. Two different values for one key are not complete.
+/// the value does not. Two different values for one key leave the
+/// preview value absent, including when the object is still truncated
+/// or trailing prose follows it. That preview is not complete.
 pub fn preview_args(raw: &str) -> ArgumentPreview {
     if let Ok(value) = serde_json::from_str::<Value>(raw) {
         if matches!(
@@ -288,13 +290,25 @@ pub fn preview_args(raw: &str) -> ArgumentPreview {
         };
     }
     let padded = format!("{}\n", raw.trim_end());
-    if let Some(closed) = salvage::close_truncated(&padded)
-        && let Ok(value) = serde_json::from_str::<Value>(closed.text.trim())
-    {
-        return ArgumentPreview {
-            value: Some(value),
-            complete: false,
-        };
+    if let Some(closed) = salvage::close_truncated(&padded) {
+        let text = closed.text.trim();
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            // Closing the stack can make duplicate keys look like JSON.
+            // serde_json keeps the last one. Disagreeing values stay absent.
+            if matches!(
+                syntax::duplicate_key_notes(text),
+                Err(RepairError::Ambiguous(_))
+            ) {
+                return ArgumentPreview {
+                    value: None,
+                    complete: false,
+                };
+            }
+            return ArgumentPreview {
+                value: Some(value),
+                complete: false,
+            };
+        }
     }
     ArgumentPreview {
         value: None,
@@ -4086,9 +4100,21 @@ mod tests {
             repair_json(r#"{"a":1,"a":2}"#),
             RepairOutcome::Ambiguous(_)
         ));
+        for raw in [
+            "{\"a\":1,\"a\":2 }",
+            "{\"a\":1,\"a\":2",
+            "{\"a\":1,\"a\":2} thanks",
+        ] {
+            let open = preview_args(raw);
+            assert!(open.value.is_none(), "{raw:?} -> {open:?}");
+            assert!(!open.complete, "{raw:?} -> {open:?}");
+        }
         let same = preview_args(r#"{"a":1,"a":1}"#);
         assert!(same.complete, "{same:?}");
         assert_eq!(same.value, Some(json!({"a": 1})));
+        let open_same = preview_args("{\"a\":1,\"a\":1");
+        assert!(!open_same.complete, "{open_same:?}");
+        assert_eq!(open_same.value, Some(json!({"a": 1})));
     }
 
     #[test]
