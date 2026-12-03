@@ -1142,6 +1142,14 @@ mod tests {
             }
             other => panic!("apostrophe shorthand -> {other:?}"),
         }
+        assert!(
+            matches!(
+                repair_json("<parameter=dirPath>a</parameter><parameter=\"dirPath\">b</parameter>"),
+                RepairOutcome::Ambiguous(_)
+            ),
+            "{:?}",
+            repair_json("<parameter=dirPath>a</parameter><parameter=\"dirPath\">b</parameter>")
+        );
     }
 
     #[test]
@@ -4149,6 +4157,9 @@ mod tests {
         let open_same = preview_args("{\"a\":1,\"a\":1");
         assert!(!open_same.complete, "{open_same:?}");
         assert_eq!(open_same.value, Some(json!({"a": 1})));
+        let nested = preview_args("{\"a\":{\"b\":1,\"b\":2}");
+        assert!(nested.value.is_none(), "{nested:?}");
+        assert!(!nested.complete, "{nested:?}");
     }
 
     #[test]
