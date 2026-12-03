@@ -382,6 +382,52 @@ pub(crate) fn xml_parameters(raw: &str) -> Result<Option<(Value, Vec<Rewrite>)>,
     Ok(Some((Value::Object(object), rewrites)))
 }
 
+/// Index of the closing quote in `body`, which starts after the opener.
+/// A `'` before a letter or digit stays in the name (`O'Reilly`, `L'été`).
+/// Any other `'`, including `>`, whitespace, or end, closes it. `"` still
+/// closes at the first quote.
+fn closing_quote_index(body: &str, quote: char) -> Option<usize> {
+    if quote == '\'' {
+        body.char_indices().find_map(|(index, ch)| {
+            if ch != '\'' {
+                return None;
+            }
+            let inside = body[index + 1..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_alphanumeric());
+            if inside { None } else { Some(index) }
+        })
+    } else {
+        body.find(quote)
+    }
+}
+
+/// Drop one pair of quotes around a `<parameter=...>` name.
+/// After the closer, only whitespace may remain. An empty name is refused.
+fn unquote_shorthand_name(raw_name: &str) -> Result<String, RepairError> {
+    let Some(quote) = raw_name
+        .chars()
+        .next()
+        .filter(|ch| *ch == '"' || *ch == '\'')
+    else {
+        return Ok(raw_name.to_string());
+    };
+    let body = &raw_name[quote.len_utf8()..];
+    let end = closing_quote_index(body, quote)
+        .ok_or_else(|| RepairError::Unfixable("xml parameter name quote is not closed".into()))?;
+    let name = &body[..end];
+    if name.is_empty() {
+        return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+    }
+    if !body[end + quote.len_utf8()..].trim().is_empty() {
+        return Err(RepairError::Unfixable(
+            "xml parameter name has trailing text".into(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
 fn parameter_name(after: &str) -> Result<(String, &str), RepairError> {
     let after = after.trim_start();
     if let Some(rest) = after.strip_prefix('=') {
@@ -389,11 +435,12 @@ fn parameter_name(after: &str) -> Result<(String, &str), RepairError> {
         let end = rest
             .find('>')
             .ok_or_else(|| RepairError::Unfixable("xml parameter name is not closed".into()))?;
-        let name = rest[..end].trim();
-        if name.is_empty() {
+        let raw_name = rest[..end].trim();
+        if raw_name.is_empty() {
             return Err(RepairError::Unfixable("xml parameter name is empty".into()));
         }
-        return Ok((name.to_string(), &rest[end + 1..]));
+        let name = unquote_shorthand_name(raw_name)?;
+        return Ok((name, &rest[end + 1..]));
     }
     let Some(rest) = after.strip_prefix("name=") else {
         return Err(RepairError::Unfixable("xml parameter has no name".into()));
@@ -404,24 +451,8 @@ fn parameter_name(after: &str) -> Result<(String, &str), RepairError> {
         .filter(|ch| *ch == '"' || *ch == '\'')
         .ok_or_else(|| RepairError::Unfixable("xml parameter name is not quoted".into()))?;
     let rest = &rest[1..];
-    // A `'` before a letter or digit stays in the name (`O'Reilly`, `L'été`).
-    // Any other `'`, including `>`, whitespace, or end, closes it. `"` still
-    // closes at the first quote.
-    let end = if quote == '\'' {
-        rest.char_indices().find_map(|(index, ch)| {
-            if ch != '\'' {
-                return None;
-            }
-            let inside = rest[index + 1..]
-                .chars()
-                .next()
-                .is_some_and(|next| next.is_alphanumeric());
-            if inside { None } else { Some(index) }
-        })
-    } else {
-        rest.find(quote)
-    }
-    .ok_or_else(|| RepairError::Unfixable("xml parameter name quote is not closed".into()))?;
+    let end = closing_quote_index(rest, quote)
+        .ok_or_else(|| RepairError::Unfixable("xml parameter name quote is not closed".into()))?;
     let name = &rest[..end];
     if name.is_empty() {
         return Err(RepairError::Unfixable("xml parameter name is empty".into()));

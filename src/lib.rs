@@ -1111,6 +1111,40 @@ mod tests {
     }
 
     #[test]
+    fn xml_quoted_parameter_shorthand_drops_the_quotes() {
+        let double = repair_json(r#"<parameter="dirPath">src</parameter>"#);
+        let single = repair_json("<parameter='dirPath'>src</parameter>");
+        let bare = repair_json("<parameter=dirPath>src</parameter>");
+        match (double, single, bare) {
+            (
+                RepairOutcome::Repaired { value: left, .. },
+                RepairOutcome::Repaired { value: mid, .. },
+                RepairOutcome::Repaired { value: right, .. },
+            ) => {
+                assert_eq!(left["dirPath"], "src", "{left}");
+                assert_eq!(mid["dirPath"], "src", "{mid}");
+                assert_eq!(right["dirPath"], "src", "{right}");
+            }
+            other => panic!("expected repaired names, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                repair_json(r#"<parameter="">src</parameter>"#),
+                RepairOutcome::Unfixable(_)
+            ),
+            "{:?}",
+            repair_json(r#"<parameter="">src</parameter>"#)
+        );
+        match repair_json("<parameter='O'Reilly'>x</parameter>") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["O'Reilly"], "x", "{value}");
+                assert!(value.get("O").is_none(), "{value}");
+            }
+            other => panic!("apostrophe shorthand -> {other:?}"),
+        }
+    }
+
+    #[test]
     fn single_quoted_xml_name_keeps_an_apostrophe() {
         let apostrophe = repair_json("<parameter name='O'Reilly'>x</parameter>");
         let quoted = repair_json(r#"<parameter name="O'Reilly">x</parameter>"#);
