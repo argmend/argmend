@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.3](https://github.com/argmend/argmend/compare/v0.4.2...v0.4.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* keep a caret inside an unquoted Windows path ([#237](https://github.com/argmend/argmend/issues/237)) ([ddea326](https://github.com/argmend/argmend/commit/ddea326e805f885888a07cb0e9a08c14ae935247))
+* keep a preview and an xml name aligned with repair ([#242](https://github.com/argmend/argmend/issues/242)) ([0d26592](https://github.com/argmend/argmend/commit/0d2659291afa87e2110314071dba7f20a76b2f9d))
+
 ## [0.4.2](https://github.com/argmend/argmend/compare/v0.4.1...v0.4.2) (2026-11-21)
 
 
