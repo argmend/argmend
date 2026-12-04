@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.4](https://github.com/argmend/argmend/compare/v0.4.3...v0.4.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* keep a caret inside a quoted Windows path ([#244](https://github.com/argmend/argmend/issues/244)) ([8206bc7](https://github.com/argmend/argmend/commit/8206bc7cf785ba519d4678a798e1fb0f5c2136a1)), closes [#243](https://github.com/argmend/argmend/issues/243)
+
 ## [0.4.3](https://github.com/argmend/argmend/compare/v0.4.2...v0.4.3) (2026-12-03)
 
 
