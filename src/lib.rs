@@ -199,7 +199,9 @@ pub enum RepairError {
 /// stays there, and a missing comma between two of those paths is inserted.
 /// A comma inside the filename stays when that name has no extension yet.
 /// A semicolon between filename characters stays.
-/// A caret in the filename stays. `{n: 1^2}` stays unfixable.
+/// A caret in the filename stays, including a quoted drive path and a
+/// quoted UNC path, so a later `\n`, `\t`, `\b`, `\f`, `\r`, or `\u`
+/// stays text. `{n: 1^2}` stays unfixable.
 /// `//` or `/*` after a port or a path digit stays in that path.
 /// `{n: 12 // note}` is still a comment. `//` and `/*` inside a
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
@@ -3924,6 +3926,75 @@ mod tests {
             repair_json("{n: 1^2}"),
             RepairOutcome::Unfixable(_)
         ));
+    }
+
+    #[test]
+    fn quoted_windows_path_keeps_a_caret_before_a_short_escape() {
+        fn path_codes(raw: &str) -> Vec<u32> {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail.contains("windows path")),
+                        "{raw} {repairs:?}"
+                    );
+                    value["path"]
+                        .as_str()
+                        .expect("path")
+                        .chars()
+                        .map(u32::from)
+                        .collect()
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            path_codes(r#"{"path":"C:\dir\a^\notes.txt"}"#),
+            vec![
+                67, 58, 92, 100, 105, 114, 92, 97, 94, 92, 110, 111, 116, 101, 115, 46, 116, 120,
+                116,
+            ]
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"\\server\share\a^b\notes.txt"}"#),
+            vec![
+                92, 92, 115, 101, 114, 118, 101, 114, 92, 115, 104, 97, 114, 101, 92, 97, 94, 98,
+                92, 110, 111, 116, 101, 115, 46, 116, 120, 116,
+            ]
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"C:\dir\a^\u0065.txt"}"#),
+            r"C:\dir\a^\u0065.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+
+        let schema = json!({
+            "type": "object",
+            "properties": { "path": {"type": "string"} }
+        });
+        let repaired = repair_args(&RepairRequest::new(
+            "read_file",
+            r#"{"path":"C:\dir\a^\notes.txt"}"#,
+            Some(&schema),
+        ))
+        .expect("schema");
+        let codes: Vec<u32> = repaired.value["path"]
+            .as_str()
+            .expect("path")
+            .chars()
+            .map(u32::from)
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                67, 58, 92, 100, 105, 114, 92, 97, 94, 92, 110, 111, 116, 101, 115, 46, 116, 120,
+                116,
+            ]
+        );
     }
 
     #[test]
