@@ -4473,6 +4473,26 @@ mod tests {
     }
 
     #[test]
+    fn many_ideographic_spaces_stay_fast() {
+        let spaces = "\u{3000}".repeat(8_000);
+        let raw = format!("{{a: 1{spaces}b: 2}}");
+        let started = std::time::Instant::now();
+        let outcome = repair_json(&raw);
+        let elapsed = started.elapsed();
+        match outcome {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["a"], 1);
+                assert_eq!(value["b"], 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            elapsed.as_millis() < 500,
+            "ideographic spaces took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn comment_after_a_port_or_path_digit_stays_in_the_value() {
         match repair_json("{url: http://example.com:8080//api, n: 1}") {
             RepairOutcome::Repaired { value, .. } => {
