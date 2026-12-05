@@ -2119,6 +2119,27 @@ fn is_relative_path_body(body: &[char]) -> bool {
     relative_quoted_end(body, 0) == Some(body.len())
 }
 
+/// A decoded string whose JSON short escape was a Windows separator.
+/// A drive letter and a UNC prefix are checked before substitution.
+/// A relative path is checked after each control is put back as `\`.
+pub(crate) fn path_controls_are_separators(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() >= 2 && chars[0].is_ascii_alphabetic() && chars[1] == ':' {
+        return true;
+    }
+    if chars.len() >= 2 && chars[0] == '\\' && chars[1] == '\\' {
+        return true;
+    }
+    let substituted: Vec<char> = chars
+        .into_iter()
+        .map(|ch| match ch {
+            '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}' => '\\',
+            other => other,
+        })
+        .collect();
+    is_relative_path_body(&substituted)
+}
+
 fn embedded_relative_mask(body: &[char]) -> Vec<bool> {
     let mut mask = vec![false; body.len()];
     let mut index = 0;
@@ -2250,24 +2271,44 @@ fn path_brace_owns_closer(chars: &[char], open: usize, close: usize) -> bool {
     after_sep && !chars[open + 1..close].contains(&'.')
 }
 
-fn index_in_unquoted_path(chars: &[char], index: usize) -> bool {
-    let mut start = index;
-    while start > 0 {
-        let prev = chars[start - 1];
-        if is_unquoted_path_char(prev) || (prev.is_whitespace() && !prev.is_ascii_whitespace()) {
-            start -= 1;
+/// One left-to-right pass. Asking again at every non-ASCII space walked
+/// the same prefix and made a padded tool call take seconds.
+fn unquoted_path_mask(chars: &[char]) -> Vec<bool> {
+    let mut mask = vec![false; chars.len()];
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '"' {
+            index = skip_quoted(chars, index);
             continue;
         }
-        break;
-    }
-    let mut cursor = start;
-    while cursor <= index {
-        if unquoted_path_end(chars, cursor).is_some_and(|end| index < end) {
-            return true;
+        if let Some(end) = unquoted_path_end(chars, index) {
+            for slot in &mut mask[index..end] {
+                *slot = true;
+            }
+            index = end;
+            continue;
         }
-        cursor += 1;
+        index += 1;
     }
-    false
+    mask
+}
+
+fn skip_quoted(chars: &[char], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        let ch = chars[index];
+        index += 1;
+        if ch == '\\' {
+            if index < chars.len() {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '"' {
+            break;
+        }
+    }
+    index
 }
 
 fn is_url_char(ch: char) -> bool {
@@ -2375,13 +2416,14 @@ pub(crate) fn normalize_unicode_space(s: &str) -> String {
     }
     let chars: Vec<char> = s.chars().collect();
     let len = chars.len();
+    let in_path = unquoted_path_mask(&chars);
     let mut out = String::with_capacity(s.len());
     let mut index = 0;
     while index < len {
         if chars[index] != '"' {
             if chars[index].is_whitespace()
                 && !chars[index].is_ascii_whitespace()
-                && !index_in_unquoted_path(&chars, index)
+                && !in_path[index]
             {
                 out.push(' ');
             } else {

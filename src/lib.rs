@@ -226,13 +226,15 @@ pub enum RepairError {
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
 /// unquoted path stay. A bare `0x10` still becomes 16.
 /// A sentence after one object or array is removed, as in `{"a": 1}`
-/// followed by `Done.`. A hostname or a filename is not that sentence.
+/// followed by `Done.`. A hostname, a filename, a relative path such as
+/// `./notes.txt`, and a single-quoted string are not that sentence.
 /// The same sentence before the value, as in
 /// `Here is the call: {"a": 1}`, stays unfixable. A markdown fence that
 /// starts the input is unwrapped. A word before that fence stays unfixable.
 /// A `<tool_call>` tag around the value stays unfixable. A second JSON value
 /// stays unfixable. [`repair_json_with`] can take one object or array after
-/// that prose or tag. Two JSON values are still not guessed. An extra `}`
+/// that prose or tag. Two JSON values are still not guessed. A string or a
+/// number beside that tag is a second value too. An extra `}`
 /// or `]` stays unfixable. A missing inner closer is
 /// inserted when the outer closer is present. A number that is the last
 /// character stays unfixable. Whitespace after that number closes the container.
@@ -570,7 +572,9 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 ///
 /// A string property named `path`, `file`, `file_path`, `filepath`, or
 /// `path_name` keeps a Windows separator. Another string property keeps a
-/// one-letter label escape such as `Q:\nWhat`.
+/// one-letter label escape such as `Q:\nWhat`. A decoded newline in a UNC
+/// path or a relative path is put back the same way. A newline in text that
+/// is not one of those paths stays a newline.
 ///
 /// A JSON boolean schema `true` returns the value unchanged. `false` is an
 /// error. A string is not parsed again when the schema asks for an object or
@@ -4380,6 +4384,50 @@ mod tests {
     }
 
     #[test]
+    fn path_property_normalize_keeps_unc_and_relative_separators() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "file": {"type": "string"},
+                "prompt": {"type": "string"}
+            }
+        });
+        let unc: serde_json::Value =
+            serde_json::from_str(r#"{"path":"\\\\server\nshare","prompt":"Q:\nWhat"}"#)
+                .expect("unc json");
+        let repaired = normalize(&unc, &schema).expect("unc");
+        assert_eq!(repaired.value["path"], "\\\\server\\nshare");
+        assert_eq!(repaired.value["prompt"], "Q:\nWhat");
+
+        let relative: serde_json::Value =
+            serde_json::from_str(r#"{"path":"src\nnotes.txt"}"#).expect("relative json");
+        let repaired = normalize(&relative, &schema).expect("relative");
+        assert_eq!(repaired.value["path"], "src\\nnotes.txt");
+
+        let dot: serde_json::Value =
+            serde_json::from_str(r#"{"path":".\nnotes.txt"}"#).expect("dot json");
+        assert_eq!(
+            normalize(&dot, &schema).expect("dot").value["path"],
+            ".\\nnotes.txt"
+        );
+
+        let tab: serde_json::Value =
+            serde_json::from_str(r#"{"file":"src\tfile.txt"}"#).expect("tab json");
+        assert_eq!(
+            normalize(&tab, &schema).expect("tab").value["file"],
+            "src\\tfile.txt"
+        );
+
+        let prose: serde_json::Value =
+            serde_json::from_str(r#"{"path":"hello\nworld"}"#).expect("prose json");
+        assert_eq!(
+            normalize(&prose, &schema).expect("prose").value["path"],
+            "hello\nworld"
+        );
+    }
+
+    #[test]
     fn unquoted_brace_in_a_path_does_not_take_the_object_closer() {
         match repair_json("{path: C:\\dir\\a{file.txt\u{7d}") {
             RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
@@ -4422,6 +4470,26 @@ mod tests {
         }
         let elapsed = started.elapsed();
         assert!(elapsed.as_millis() < 500, "comma path took {elapsed:?}");
+    }
+
+    #[test]
+    fn many_ideographic_spaces_stay_fast() {
+        let spaces = "\u{3000}".repeat(8_000);
+        let raw = format!("{{a: 1{spaces}b: 2}}");
+        let started = std::time::Instant::now();
+        let outcome = repair_json(&raw);
+        let elapsed = started.elapsed();
+        match outcome {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["a"], 1);
+                assert_eq!(value["b"], 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            elapsed.as_millis() < 500,
+            "ideographic spaces took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -4611,6 +4679,60 @@ mod tests {
         match repair_json("{\"a\": 1}\nThanks") {
             RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
             other => panic!("Thanks is still prose -> {other:?}"),
+        }
+        match repair_json("{\"a\": 1} ... done") {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("ellipsis is still prose -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_path_or_quoted_string_after_json_is_not_prose() {
+        for raw in [
+            "{\"a\":1} ./notes.txt",
+            "{\"a\":1} ../temp\\a.txt",
+            "{\"a\":1} .\\notes.txt",
+            "{\"a\":1} 'hello'",
+            "```json\n{\"a\": 1}\n```\n./notes.txt",
+            "```json\n{\"a\": 1}\n```\n../temp\\a.txt",
+            "```json\n{\"a\": 1}\n```\n.\\notes.txt",
+            "```json\n{\"a\": 1}\n```\n'hello'",
+        ] {
+            let outcome = repair_json(raw);
+            assert!(
+                matches!(outcome, RepairOutcome::Unfixable(_)),
+                "{raw:?} -> {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_prose_does_not_drop_a_second_literal() {
+        let mut options = RepairOptions::new();
+        options.leading_prose = true;
+        for raw in [
+            "<tool_call>{\"a\":1}</tool_call> \"b\"",
+            "<tool_call>{\"a\":1}</tool_call> 2",
+            "<tool_call>{\"a\":1}</tool_call> true",
+            "\"b\" <tool_call>{\"a\":1}</tool_call>",
+            "2 <tool_call>{\"a\":1}</tool_call>",
+        ] {
+            let outcome = repair_json_with(raw, options);
+            assert!(
+                matches!(
+                    outcome,
+                    RepairOutcome::Unfixable(_) | RepairOutcome::Ambiguous(_)
+                ),
+                "{raw:?} -> {outcome:?}"
+            );
+        }
+        match repair_json_with("<tool_call>{\"a\":1}</tool_call>", options) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("tool call alone -> {other:?}"),
+        }
+        match repair_json_with("<tool_call>{\"a\":1}</tool_call>\nDone.", options) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("Done. after a tool call -> {other:?}"),
         }
     }
 

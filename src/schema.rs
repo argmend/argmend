@@ -3120,28 +3120,24 @@ fn restored_path_value(key: &str, value: &Value, prop_schema: &Value) -> Value {
     if !PATH_KEYS.contains(&key) || !property_is_string(prop_schema) {
         return value.clone();
     }
-    restore_drive_controls(value).unwrap_or_else(|| value.clone())
+    restore_path_controls(value).unwrap_or_else(|| value.clone())
 }
 
-/// `C:` plus a newline plus `What.txt` becomes the separator the model wrote.
-fn restore_drive_controls(value: &Value) -> Option<Value> {
+/// `C:\nWhat.txt`, `\\server\nshare`, and `src\nnotes.txt` keep the separator.
+/// A newline that is not a drive, a UNC prefix, or a relative path stays.
+fn restore_path_controls(value: &Value) -> Option<Value> {
     let text = value.as_str()?;
-    let mut chars = text.chars();
-    let first = chars.next()?;
-    let second = chars.next()?;
-    if !first.is_ascii_alphabetic() || second != ':' {
-        return None;
-    }
     if !text
         .chars()
         .any(|ch| matches!(ch, '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}'))
     {
         return None;
     }
+    if !crate::syntax::path_controls_are_separators(text) {
+        return None;
+    }
     let mut out = String::new();
-    out.push(first);
-    out.push(':');
-    for ch in chars {
+    for ch in text.chars() {
         match ch {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
