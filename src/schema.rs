@@ -22,16 +22,18 @@ pub(crate) const NORMALIZE_DEPTH_LIMIT: usize = 128;
 ///
 /// `Ok` means this crate produced a value. It does not mean the schema
 /// accepts that value. An unchanged value can still miss `required`, fail
-/// `pattern` or `format`, or depend on an unresolved `$ref`.
+/// `format`, or depend on an unresolved `$ref`. A `pattern` mismatch is an
+/// error, and `format` is still not evaluated.
 ///
-/// A JSON boolean schema is unused. `true` and `false` both return the
-/// value with no rewrites. A string whose text is JSON stays a string when
+/// A JSON boolean schema `true` returns the value unchanged. `false` is an
+/// error. A string whose text is JSON stays a string when
 /// the schema type is an object or an array. `RepairOptions::embedded_json`
 /// parses that string once. [`normalize`] leaves that option off, and it
 /// leaves [`RepairOptions::wrap_scalar`] off. [`normalize_with`] takes
 /// the same switches. Path backslashes, alias renames, and truncation
-/// stay on unless the caller turns them off. `$ref` and
-/// `$dynamicRef` are not resolved. They do not veto a sibling `type`, and
+/// stay on unless the caller turns them off. A local `#/$defs` or
+/// `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`,
+/// are not. They do not veto a sibling `type`, and
 /// they do not hide a sibling bound such as `maximum`.
 ///
 /// A `parameters` object is the schema when this object is a tool wrapper,
@@ -44,7 +46,8 @@ pub(crate) const NORMALIZE_DEPTH_LIMIT: usize = 128;
 /// `else` runs, or the value stays.
 ///
 /// An array or object nested more than 128 levels returns an error
-/// (`value is nested too deeply`). [`crate::repair_args`] calls this
+/// (`value is nested too deeply`). [`RepairOptions::max_depth`] can raise
+/// that limit, and the default stays 128. [`crate::repair_args`] calls this
 /// function, so it shares that limit.
 ///
 /// `unevaluatedProperties: false` keeps a property that `allOf`, `anyOf`,
@@ -54,7 +57,8 @@ pub(crate) const NORMALIZE_DEPTH_LIMIT: usize = 128;
 /// rename a key one of those branches lists under `properties`. The same
 /// refusal applies when the object is open. An unresolved `$ref` or
 /// `$dynamicRef` on this object, or on one of those branches, blocks
-/// dropping a key. The ref is not resolved.
+/// dropping a key. A local `#/$defs` or `#/definitions` ref is resolved.
+/// Any other ref is not.
 pub fn normalize(value: &Value, schema: &Value) -> Result<Repaired, RepairError> {
     normalize_with(value, schema, RepairOptions::default())
 }
@@ -88,11 +92,12 @@ pub fn normalize_with(
     schema: &Value,
     options: RepairOptions,
 ) -> Result<Repaired, RepairError> {
-    if nested_too_deeply(value) {
+    if nested_too_deeply(value, options.max_depth) {
         return Err(RepairError::Unfixable("value is nested too deeply".into()));
     }
-    let schema = resolve_schema(schema)?;
-    let (next, rewrites) = normalize_child(value, schema, options)?;
+    let resolved = resolve_schema(schema)?;
+    let owned = inline_local_refs(resolved, schema);
+    let (next, rewrites) = normalize_child(value, &owned, options)?;
     Ok(Repaired {
         value: next,
         rewrites,
@@ -104,6 +109,16 @@ fn normalize_child(
     schema: &Value,
     options: RepairOptions,
 ) -> Result<(Value, Vec<Rewrite>), RepairError> {
+    match schema {
+        Value::Bool(false) => {
+            return Err(RepairError::Ambiguous(
+                "false schema rejects the value".into(),
+            ));
+        }
+        Value::Bool(true) => return Ok((value.clone(), Vec::new())),
+        _ => {}
+    }
+    pattern_mismatch(schema, value)?;
     // A tool wrapper stores the schema under `parameters`. A node that
     // already has a schema keyword is the schema, so that key is left alone.
     let schema = schema_view(schema);
@@ -205,7 +220,7 @@ fn take_embedded_json(
     if !fits {
         return Ok(None);
     }
-    if nested_too_deeply(&parsed) {
+    if nested_too_deeply(&parsed, options.max_depth) {
         return Err(RepairError::Unfixable("value is nested too deeply".into()));
     }
     let detail = if parsed.is_array() {
@@ -2230,7 +2245,14 @@ fn normalize_object(
 
     for (key, val) in obj {
         if let Some(prop_schema) = props.get(key) {
-            let (next, mut more) = normalize_child(val, prop_schema, options)
+            let current = restored_path_value(key, val, prop_schema);
+            if current != *val {
+                rewrites.push(rewrite(
+                    RewriteKind::Syntax,
+                    "kept windows path backslashes".into(),
+                ));
+            }
+            let (next, mut more) = normalize_child(&current, prop_schema, options)
                 .map_err(|err| prefix_property_error(key, err))?;
             place_pointer(&mut more, &pointer_token(key));
             rewrites.extend(more);
@@ -2484,10 +2506,10 @@ fn unknown_denial(schema: &Value) -> Option<&'static str> {
 }
 
 /// Heap walk. A recursive `Value` clone overflows the stack before this returns.
-fn nested_too_deeply(value: &Value) -> bool {
+fn nested_too_deeply(value: &Value, limit: usize) -> bool {
     let mut stack = vec![(value, 1usize)];
     while let Some((current, depth)) = stack.pop() {
-        if depth > NORMALIZE_DEPTH_LIMIT {
+        if depth > limit {
             return true;
         }
         let children: &[Value] = match current {
@@ -3002,6 +3024,134 @@ fn forbids_every_item(schema: &Value) -> bool {
         return true;
     }
     schema.get("items").is_none() && schema.get("unevaluatedItems") == Some(&Value::Bool(false))
+}
+
+fn pattern_mismatch(schema: &Value, value: &Value) -> Result<(), RepairError> {
+    let Some(pattern) = schema.get("pattern").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(text) = value.as_str() else {
+        return Ok(());
+    };
+    let types = schema_type_names(schema);
+    // A pattern with no string type stays unchecked. Coercion beside it
+    // is still ambiguous. This only rejects a string the schema already typed.
+    if !types.contains(&"string") {
+        return Ok(());
+    }
+    match regex::Regex::new(pattern) {
+        Ok(expression) if !expression.is_match(text) => Err(RepairError::Ambiguous(
+            "value does not match pattern".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Replace a schema that is only `{"$ref":"#/$defs/name"}` or
+/// `#/definitions/name`. A missing target, a remote ref, and a ref with
+/// sibling keywords stay as they are, so a sibling `maximum` still applies.
+fn inline_local_refs(resolved: &Value, root: &Value) -> Value {
+    let mut owned = resolved.clone();
+    inline_refs(&mut owned, root, resolved, 0);
+    owned
+}
+
+fn inline_refs(node: &mut Value, root: &Value, resolved: &Value, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    if let Some(items) = node.as_array_mut() {
+        for item in items {
+            inline_refs(item, root, resolved, depth + 1);
+        }
+        return;
+    }
+    let reference = node
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .and_then(|map| map.get("$ref"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(reference) = reference
+        && let Some(target) = local_def(root, resolved, &reference)
+    {
+        *node = target.clone();
+        inline_refs(node, root, resolved, depth + 1);
+        return;
+    }
+    let keys: Vec<String> = node
+        .as_object()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    for key in keys {
+        if key == "$defs" || key == "definitions" {
+            continue;
+        }
+        if let Some(child) = node.as_object_mut().and_then(|map| map.get_mut(&key)) {
+            inline_refs(child, root, resolved, depth + 1);
+        }
+    }
+}
+
+fn local_def<'a>(root: &'a Value, resolved: &'a Value, reference: &str) -> Option<&'a Value> {
+    let (bucket, rest) = if let Some(rest) = reference.strip_prefix("#/$defs/") {
+        ("$defs", rest)
+    } else if let Some(rest) = reference.strip_prefix("#/definitions/") {
+        ("definitions", rest)
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut node = root.get(bucket).or_else(|| resolved.get(bucket))?;
+    for segment in rest.split('/') {
+        let key = segment.replace("~1", "/").replace("~0", "~");
+        node = node.get(&key)?;
+    }
+    Some(node)
+}
+
+fn property_is_string(schema: &Value) -> bool {
+    schema_type_names(schema).contains(&"string")
+}
+
+fn restored_path_value(key: &str, value: &Value, prop_schema: &Value) -> Value {
+    if !PATH_KEYS.contains(&key) || !property_is_string(prop_schema) {
+        return value.clone();
+    }
+    restore_drive_controls(value).unwrap_or_else(|| value.clone())
+}
+
+/// `C:` plus a newline plus `What.txt` becomes the separator the model wrote.
+fn restore_drive_controls(value: &Value) -> Option<Value> {
+    let text = value.as_str()?;
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    let second = chars.next()?;
+    if !first.is_ascii_alphabetic() || second != ':' {
+        return None;
+    }
+    if !text
+        .chars()
+        .any(|ch| matches!(ch, '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}'))
+    {
+        return None;
+    }
+    let mut out = String::new();
+    out.push(first);
+    out.push(':');
+    for ch in chars {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            other => out.push(other),
+        }
+    }
+    Some(Value::String(out))
 }
 
 fn schema_type_names(schema: &Value) -> Vec<&str> {

@@ -35,9 +35,11 @@ use super::{RepairError, Rewrite, RewriteKind};
 ///     inside an unquoted path.
 /// 13. Replace unicode whitespace between tokens.
 /// 14. Replace `=` and `=>` between a key and a value.
-/// 15. Quote an unquoted drive path or `scheme://` value. A `{` that
-///     opens inside that path, and the `}` that closes it, stay in the
-///     path. A comma stays in the name until that name has an extension.
+/// 15. Quote an unquoted drive path, a relative Windows path, or a
+///     `scheme://` value. A `{` that opens inside that path, and the `}`
+///     that closes it, stay in the path. The object's own `}` does not
+///     close a `{` that has no closer of its own. A comma stays in the
+///     name until that name has an extension.
 ///     A caret stays in the name. The quoted scanner keeps that caret
 ///     too, so a later `\n`, `\t`, `\b`, `\f`, `\r`, or `\u` stays text.
 ///     A second path after a finished one is quoted too.
@@ -1491,11 +1493,11 @@ fn rewrite_string_body(body: &[char]) -> StringBodyRewrite {
             text,
         };
     }
-    let whole_path = is_drive_path_body(body);
+    let whole_path = is_drive_path_body(body) || is_relative_path_body(body);
     let mask = if whole_path {
         Vec::new()
     } else {
-        embedded_drive_mask(body)
+        merge_path_masks(embedded_drive_mask(body), embedded_relative_mask(body))
     };
     let mut out = String::with_capacity(body.len() + 8);
     let mut index = 0;
@@ -1593,7 +1595,9 @@ fn is_drive_path_body(body: &[char]) -> bool {
     true
 }
 
-/// `C:\new` and `C:\n\file` continue. `Q:\nWhat`, `Q:\n\nWhat`, and `a:\b` do not.
+/// `C:\new`, `C:\n\file`, and `C:\n^otes.txt` continue.
+/// `Q:\nWhat`, `Q:\n\nWhat`, and `a:\b` do not. An uppercase letter is a
+/// one-letter label, not a file name.
 fn short_escape_continues_path(body: &[char], slash: usize) -> bool {
     let mut at = slash;
     loop {
@@ -1607,14 +1611,18 @@ fn short_escape_continues_path(body: &[char], slash: usize) -> bool {
                 }
                 at = next;
             }
-            Some(ch)
-                if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(*ch, '.' | '_') =>
-            {
-                return true;
-            }
+            Some(ch) if root_escape_continues(*ch) => return true,
             _ => return false,
         }
     }
+}
+
+/// A file-name character after a root `\n`. An uppercase letter stays a label.
+/// A dash, as in `Plan B:\n- step`, stays a newline.
+fn root_escape_continues(ch: char) -> bool {
+    ch.is_ascii_lowercase()
+        || ch.is_ascii_digit()
+        || matches!(ch, '.' | '_' | '^' | '{' | '#' | '[')
 }
 
 /// A drive path that starts after other text. `C:\\` is already escaped
@@ -1732,10 +1740,21 @@ fn is_quoted_path_char(ch: char) -> bool {
                 | '{'
                 | '}'
                 | '^'
+                | '<'
+                | '>'
+                | '`'
+                | '|'
+                | '\u{2013}'
+                | '\u{2014}'
+                | '\u{00B7}'
+                | '\u{2026}'
+                | '\u{20AC}'
+                | '\u{00A5}'
+                | '\u{3000}'
         )
 }
 
-/// Quote a drive path or a `scheme://` URL used as one value.
+/// Quote a drive path, a relative Windows path, or a `scheme://` URL used as one value.
 ///
 /// `C:` followed by `/` or `\` is not a new key. `{a: 1}` stays a key
 /// and a number. A space ends the path when the next word is a key.
@@ -1779,7 +1798,8 @@ pub(crate) fn quote_unquoted_paths(s: &str) -> String {
 fn unquoted_path_end(chars: &[char], index: usize) -> Option<usize> {
     let end = drive_path_end(chars, index)
         .or_else(|| unc_path_end(chars, index))
-        .or_else(|| url_path_end(chars, index))?;
+        .or_else(|| url_path_end(chars, index))
+        .or_else(|| relative_unquoted_end(chars, index))?;
     (end > index).then_some(end)
 }
 
@@ -1841,9 +1861,14 @@ fn preceded_by_ident(chars: &[char], index: usize) -> bool {
 fn consume_unquoted_path(chars: &[char], start: usize) -> usize {
     let mut index = start;
     let mut brackets = 0usize;
-    let mut braces = 0usize;
+    let mut brace_at: Vec<usize> = Vec::new();
     loop {
-        while index < chars.len() && is_unquoted_path_char(chars[index]) {
+        while index < chars.len()
+            && (is_unquoted_path_char(chars[index])
+                || (index > start
+                    && chars[index].is_whitespace()
+                    && !chars[index].is_ascii_whitespace()))
+        {
             if chars[index] == '[' {
                 brackets += 1;
             }
@@ -1860,12 +1885,18 @@ fn consume_unquoted_path(chars: &[char], start: usize) -> usize {
         // brace still ends the object. `{` is not a path character, so a
         // value that starts with `{` is still a nested object.
         if index < chars.len() && chars[index] == '{' {
-            braces += 1;
+            brace_at.push(index);
             index += 1;
             continue;
         }
-        if index < chars.len() && chars[index] == '}' && braces > 0 {
-            braces -= 1;
+        // `{notes}.txt` keeps the brace pair. `a{file.txt}` at the end of
+        // the object gives that `}` back. `\{notes}` at the end stays a pair.
+        if index < chars.len()
+            && chars[index] == '}'
+            && let Some(open) = brace_at.last().copied()
+            && path_brace_owns_closer(chars, open, index)
+        {
+            brace_at.pop();
             index += 1;
             continue;
         }
@@ -2029,7 +2060,8 @@ fn path_token_end_from(chars: &[char], index: usize) -> Option<usize> {
     }
     let end = drive_path_end(chars, start)
         .or_else(|| unc_path_end(chars, start))
-        .or_else(|| url_path_end(chars, start))?;
+        .or_else(|| url_path_end(chars, start))
+        .or_else(|| relative_unquoted_end(chars, start))?;
     (end > index).then_some(end)
 }
 
@@ -2059,7 +2091,183 @@ fn is_unquoted_path_char(ch: char) -> bool {
                 | '*'
                 | '['
                 | '^'
+                | '<'
+                | '>'
+                | '`'
+                | '|'
+                | '\u{2013}'
+                | '\u{2014}'
+                | '\u{00B7}'
+                | '\u{2026}'
+                | '\u{20AC}'
+                | '\u{00A5}'
+                | '\u{3000}'
         )
+}
+
+fn merge_path_masks(mut left: Vec<bool>, right: Vec<bool>) -> Vec<bool> {
+    if left.len() < right.len() {
+        left.resize(right.len(), false);
+    }
+    for (slot, bit) in left.iter_mut().zip(right) {
+        *slot |= bit;
+    }
+    left
+}
+
+fn is_relative_path_body(body: &[char]) -> bool {
+    relative_quoted_end(body, 0) == Some(body.len())
+}
+
+fn embedded_relative_mask(body: &[char]) -> Vec<bool> {
+    let mut mask = vec![false; body.len()];
+    let mut index = 0;
+    while index < body.len() {
+        if let Some(end) = relative_quoted_end(body, index) {
+            for slot in &mut mask[index..end] {
+                *slot = true;
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    mask
+}
+
+/// `src\notes.txt`, `.\notes.txt`, `..\temp\a.txt`, and `\notes.txt`.
+/// A drive letter and a UNC prefix are not relative. A one-letter label
+/// such as `Q:\nWhat` is not either.
+fn relative_quoted_end(body: &[char], index: usize) -> Option<usize> {
+    if index > 0 && !body[index - 1].is_whitespace() {
+        return None;
+    }
+    relative_span_end(body, index, true)
+}
+
+fn relative_unquoted_end(chars: &[char], index: usize) -> Option<usize> {
+    if preceded_by_ident(chars, index) {
+        return None;
+    }
+    let end = relative_span_end(chars, index, false)?;
+    Some(consume_unquoted_path(chars, index).max(end))
+}
+
+fn relative_span_end(body: &[char], index: usize, quoted: bool) -> Option<usize> {
+    let first = body.get(index).copied()?;
+    // `[C:\a.txt]` is an array. The bracket is not the start of the path.
+    if !(first.is_ascii_alphanumeric() || first == '.' || first == '\\' || first == '_') {
+        return None;
+    }
+    if drive_shaped(body, index) || unc_shaped(body, index) {
+        return None;
+    }
+    let mut end = index;
+    while end < body.len() && relative_span_char(body[end], quoted) {
+        end += 1;
+    }
+    let span = body.get(index..end)?;
+    if span.is_empty() || !span.contains(&'\\') {
+        return None;
+    }
+    // `.\notes` and `src\notes.txt` are paths. A leading `\u0041` is an
+    // escape, not a file name. `\notes.txt` still has an extension.
+    if dot_relative_prefix(body, index) || has_extension_after_slash(span) {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn relative_span_char(ch: char, quoted: bool) -> bool {
+    if ch.is_whitespace() {
+        return false;
+    }
+    if quoted {
+        is_quoted_path_char(ch)
+    } else {
+        is_unquoted_path_char(ch)
+    }
+}
+
+fn drive_shaped(body: &[char], index: usize) -> bool {
+    body.get(index).is_some_and(|ch| ch.is_ascii_alphabetic())
+        && body.get(index + 1) == Some(&':')
+        && matches!(body.get(index + 2), Some('\\' | '/'))
+}
+
+fn unc_shaped(body: &[char], index: usize) -> bool {
+    body.get(index) == Some(&'\\') && body.get(index + 1) == Some(&'\\')
+}
+
+fn dot_relative_prefix(body: &[char], index: usize) -> bool {
+    body.get(index) == Some(&'.')
+        && (body.get(index + 1) == Some(&'\\')
+            || (body.get(index + 1) == Some(&'.') && body.get(index + 2) == Some(&'\\')))
+}
+
+fn has_extension_after_slash(span: &[char]) -> bool {
+    let mut saw_slash = false;
+    let mut saw_dot = false;
+    for ch in span {
+        if *ch == '\\' || *ch == '/' {
+            saw_slash = true;
+            saw_dot = false;
+            continue;
+        }
+        if !saw_slash {
+            continue;
+        }
+        if *ch == '.' {
+            saw_dot = true;
+            continue;
+        }
+        if saw_dot && ch.is_ascii_alphanumeric() {
+            return true;
+        }
+        if saw_dot {
+            saw_dot = false;
+        }
+    }
+    false
+}
+
+/// The `}` belongs to `{notes}` when the file name continues, or when a
+/// later `}` still closes the object. `\{notes}` at the end of the input
+/// is that pair. `a{file.txt}` gives the final `}` back to the object.
+fn path_brace_owns_closer(chars: &[char], open: usize, close: usize) -> bool {
+    let mut next = close + 1;
+    while next < chars.len() && chars[next].is_ascii_whitespace() {
+        next += 1;
+    }
+    if next < chars.len() && is_unquoted_path_char(chars[next]) {
+        return true;
+    }
+    if chars[next..].contains(&'}') {
+        return true;
+    }
+    let after_sep = open > 0 && matches!(chars[open - 1], '\\' | '/');
+    after_sep && !chars[open + 1..close].contains(&'.')
+}
+
+fn index_in_unquoted_path(chars: &[char], index: usize) -> bool {
+    let mut start = index;
+    while start > 0 {
+        let prev = chars[start - 1];
+        if is_unquoted_path_char(prev) || (prev.is_whitespace() && !prev.is_ascii_whitespace()) {
+            start -= 1;
+            continue;
+        }
+        break;
+    }
+    let mut cursor = start;
+    while cursor <= index {
+        if unquoted_path_end(chars, cursor).is_some_and(|end| index < end) {
+            return true;
+        }
+        cursor += 1;
+    }
+    false
 }
 
 fn is_url_char(ch: char) -> bool {
@@ -2171,7 +2379,10 @@ pub(crate) fn normalize_unicode_space(s: &str) -> String {
     let mut index = 0;
     while index < len {
         if chars[index] != '"' {
-            if chars[index].is_whitespace() && !chars[index].is_ascii_whitespace() {
+            if chars[index].is_whitespace()
+                && !chars[index].is_ascii_whitespace()
+                && !index_in_unquoted_path(&chars, index)
+            {
                 out.push(' ');
             } else {
                 out.push(chars[index]);

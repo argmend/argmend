@@ -107,6 +107,12 @@ pub struct RepairOptions {
     ///
     /// Off by default. A value that fails the item schema is ambiguous.
     pub wrap_scalar: bool,
+    /// Deepest array or object [`normalize`] will walk.
+    ///
+    /// The default is 128. A higher value lets a caller accept a deeper
+    /// tool argument. A value past the chosen limit is
+    /// [`RepairError::Unfixable`], not a panic.
+    pub max_depth: usize,
 }
 
 impl RepairOptions {
@@ -126,6 +132,7 @@ impl Default for RepairOptions {
             embedded_json: false,
             leading_prose: false,
             wrap_scalar: false,
+            max_depth: schema::NORMALIZE_DEPTH_LIMIT,
         }
     }
 }
@@ -194,14 +201,26 @@ pub enum RepairError {
 /// A repeated XML parameter name is [`RepairOutcome::Ambiguous`].
 /// An unescaped quote inside a string is Ambiguous too.
 /// A Windows path keeps its backslashes, including one inside a sentence.
+/// A relative path keeps them too, including `src\notes.txt`, `.\notes.txt`,
+/// `..\temp\a.txt`, and `\notes.txt`.
+/// Non-ASCII whitespace inside an unquoted path stays in the path.
+/// U+3000 does not become U+0020.
 /// A JSON escape after a one-letter label, such as `Q:\n` or `Q:\n\n`, stays that escape.
 /// An unquoted drive path is one string. A `{...}` inside that path
-/// stays there, and a missing comma between two of those paths is inserted.
+/// stays there. The `}` that closes the surrounding object is not that closer
+/// when the `{` in the path has no closer of its own.
+/// A missing comma between two of those paths is inserted.
 /// A comma inside the filename stays when that name has no extension yet.
 /// A semicolon between filename characters stays.
 /// A caret in the filename stays, including a quoted drive path and a
 /// quoted UNC path, so a later `\n`, `\t`, `\b`, `\f`, `\r`, or `\u`
-/// stays text. `{n: 1^2}` stays unfixable.
+/// stays text. A caret immediately after a root `\n`, `\t`, `\b`, `\f`, or
+/// `\r` stays in the file name too. `Q:\nWhat` stays a newline.
+/// `<`, `>`, a backtick, `|`, an en dash, an em dash, a middle dot, an
+/// ellipsis, a euro sign, a yen sign, and an ideographic space stay in a
+/// drive or UNC path, so a later `\n` stays text. A UNC path keeps both
+/// leading backslashes when the name contains `|`.
+/// `{n: 1^2}` stays unfixable.
 /// `//` or `/*` after a port or a path digit stays in that path.
 /// `{n: 12 // note}` is still a comment. `//` and `/*` inside a
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
@@ -251,10 +270,11 @@ pub struct ArgumentPreview {
 
 /// Preview a tool-call argument while tokens are still arriving.
 ///
-/// This does not repair the text. [`repair_json`] still returns
+/// An unclosed value is not repaired. [`repair_json`] still returns
 /// [`RepairOutcome::Unfixable`] for `[1, 2, 3`. The preview may show
 /// `[1, 2, 3]` with `complete: false`. That partial value must not be
 /// passed to a tool. An unclosed string has no value and does not panic.
+/// A complete string keeps a Windows separator that [`repair_json`] would keep.
 /// JSON whitespace still counts as complete. A no-break space around
 /// the value does not. Two different values for one key leave the
 /// preview value absent, including when the object is still truncated
@@ -268,6 +288,15 @@ pub fn preview_args(raw: &str) -> ArgumentPreview {
             return ArgumentPreview {
                 value: None,
                 complete: false,
+            };
+        }
+        let passed = syntax::pass_string_backslashes(raw);
+        if passed.text != raw
+            && let Ok(fixed) = serde_json::from_str::<Value>(&passed.text)
+        {
+            return ArgumentPreview {
+                value: Some(fixed),
+                complete: true,
             };
         }
         return ArgumentPreview {
@@ -425,6 +454,8 @@ fn salvage_value(raw: &str, options: RepairOptions) -> Result<(Value, Vec<Rewrit
 
 /// Non-ASCII whitespace around the document, such as U+00A0.
 /// ASCII whitespace is left in place so a valid document stays Valid.
+/// Non-ASCII whitespace inside an unquoted path stays in the path.
+/// U+3000 does not become U+0020.
 fn without_edge_unicode_whitespace(raw: &str) -> Option<&str> {
     let mut start = 0;
     let mut end = raw.len();
@@ -532,17 +563,23 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// Parse `raw`, then apply [`normalize`] when a schema is present.
 ///
 /// `Ok` means this crate produced JSON. It does not mean the schema accepts
-/// that JSON. A value that already fails `required`, `pattern`, `format`,
-/// or an unresolved `$ref` stays in place when nothing was rewritten. The
-/// host still validates before it runs a tool.
+/// that JSON. A value that already fails `required` or `format`, or an
+/// unresolved `$ref`, stays in place when nothing was rewritten. A `pattern`
+/// mismatch is an error, and `format` is still not evaluated. The host still
+/// validates before it runs a tool.
 ///
-/// A schema that is the JSON boolean `true` or `false` is not applied. A
-/// string is not parsed again when the schema asks for an object or an
-/// array, unless [`RepairOptions::embedded_json`] is set. That parse runs
-/// once. A string that is not JSON stays a string. An unresolved `$ref`
-/// does not block a sibling keyword this crate
-/// can check. A checkable sibling, such as `maximum`, still applies. A closed
-/// object does not drop a key an unresolved `$ref` or `$dynamicRef` might name.
+/// A string property named `path`, `file`, `file_path`, `filepath`, or
+/// `path_name` keeps a Windows separator. Another string property keeps a
+/// one-letter label escape such as `Q:\nWhat`.
+///
+/// A JSON boolean schema `true` returns the value unchanged. `false` is an
+/// error. A string is not parsed again when the schema asks for an object or
+/// an array, unless [`RepairOptions::embedded_json`] is set. That parse runs
+/// once. A string that is not JSON stays a string. A local `#/$defs` or
+/// `#/definitions` ref is resolved. Any other ref is not. An unresolved
+/// `$ref` does not block a sibling keyword this crate can check. A checkable
+/// sibling, such as `maximum`, still applies. A closed object does not drop
+/// a key an unresolved `$ref` or `$dynamicRef` might name.
 ///
 /// Blank input is `{}`, `[]`, or null, matching the schema type.
 ///
@@ -3443,12 +3480,6 @@ mod tests {
                         .any(|item| item.detail.contains("windows path")),
                     "{repairs:?}"
                 );
-                assert!(
-                    repairs
-                        .iter()
-                        .any(|item| item.detail.contains("invalid escape")),
-                    "{repairs:?}"
-                );
             }
             other => panic!("path and an invalid escape -> {other:?}"),
         }
@@ -3995,6 +4026,385 @@ mod tests {
                 116,
             ]
         );
+    }
+
+    #[test]
+    fn quoted_root_filename_keeps_a_caret_after_a_short_escape() {
+        fn path_codes(raw: &str) -> Vec<u32> {
+            match repair_json(raw) {
+                RepairOutcome::Valid(value) | RepairOutcome::Repaired { value, .. } => {
+                    value["path"]
+                        .as_str()
+                        .expect("path")
+                        .chars()
+                        .map(u32::from)
+                        .collect()
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            path_codes(r#"{"path":"C:\n^otes.txt"}"#),
+            "C:\\n^otes.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"C:\t^emp\a.txt"}"#),
+            "C:\\t^emp\\a.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"C:\b^in\tool.exe"}"#),
+            "C:\\b^in\\tool.exe"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"C:\r^eport.txt"}"#),
+            "C:\\r^eport.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"C:\f^ile.txt"}"#),
+            "C:\\f^ile.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        let see = match repair_json(r#"{"text":"see C:\n^otes.txt"}"#) {
+            RepairOutcome::Valid(value) | RepairOutcome::Repaired { value, .. } => value["text"]
+                .as_str()
+                .expect("text")
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            see,
+            "see C:\\n^otes.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            path_codes("{path: 'C:\\n^otes.txt'}"),
+            "C:\\n^otes.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"C:\n{otes.txt"}"#),
+            "C:\\n{otes.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"C:\n#2.txt"}"#),
+            "C:\\n#2.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            path_codes(r#"{"path":"C:\n[1].txt"}"#),
+            "C:\\n[1].txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn relative_windows_path_keeps_short_escapes() {
+        fn codes(raw: &str, field: &str) -> Vec<u32> {
+            match repair_json(raw) {
+                RepairOutcome::Valid(value) | RepairOutcome::Repaired { value, .. } => value[field]
+                    .as_str()
+                    .expect(field)
+                    .chars()
+                    .map(u32::from)
+                    .collect(),
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            codes(r#"{"path":"src\notes.txt"}"#, "path"),
+            "src\\notes.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{"path":"src\bin\tool.exe"}"#, "path"),
+            "src\\bin\\tool.exe"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{"path":".\notes.txt"}"#, "path"),
+            ".\\notes.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{"path":"..\temp\a.txt"}"#, "path"),
+            "..\\temp\\a.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{"path":"\notes.txt"}"#, "path"),
+            "\\notes.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{path: 'src\notes.txt'}"#, "path"),
+            "src\\notes.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{"text":"see src\notes.txt"}"#, "text"),
+            "see src\\notes.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{path: src\notes.txt}"#, "path"),
+            "src\\notes.txt".chars().map(u32::from).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn path_keeps_a_character_outside_the_allowlist() {
+        fn codes(raw: &str, field: &str) -> Vec<u32> {
+            match repair_json(raw) {
+                RepairOutcome::Valid(value) | RepairOutcome::Repaired { value, .. } => value[field]
+                    .as_str()
+                    .expect(field)
+                    .chars()
+                    .map(u32::from)
+                    .collect(),
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            codes(r#"{"path":"C:\dir\a|\notes.txt"}"#, "path"),
+            "C:\\dir\\a|\\notes.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{"text":"see C:\dir\a<\notes.txt"}"#, "text"),
+            "see C:\\dir\\a<\\notes.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{path: 'C:\dir\a`\notes.txt'}"#, "path"),
+            "C:\\dir\\a`\\notes.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{"path":"\\server\share\a|\notes.txt"}"#, "path"),
+            "\\\\server\\share\\a|\\notes.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            codes(r#"{path: C:\dir\a|\notes.txt}"#, "path"),
+            "C:\\dir\\a|\\notes.txt"
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        );
+        for mark in [
+            '>', '\u{2013}', '\u{2014}', '\u{00B7}', '\u{2026}', '\u{20AC}', '\u{00A5}', '\u{3000}',
+        ] {
+            let raw = format!("{{\"path\":\"C:\\dir\\a{mark}\\notes.txt\"}}");
+            let expect = format!("C:\\dir\\a{mark}\\notes.txt");
+            assert_eq!(
+                codes(&raw, "path"),
+                expect.chars().map(u32::from).collect::<Vec<_>>(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn unquoted_path_keeps_an_ideographic_space() {
+        let raw = "{path: C:\\dir\\a\u{3000}\\notes.txt}";
+        match repair_json(raw) {
+            RepairOutcome::Valid(value) | RepairOutcome::Repaired { value, .. } => {
+                let codes: Vec<u32> = value["path"]
+                    .as_str()
+                    .expect("path")
+                    .chars()
+                    .map(u32::from)
+                    .collect();
+                assert_eq!(
+                    codes,
+                    "C:\\dir\\a\u{3000}\\notes.txt"
+                        .chars()
+                        .map(u32::from)
+                        .collect::<Vec<_>>()
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn pattern_mismatch_is_not_ok() {
+        let schema = json!({"type": "string", "pattern": "^src/"});
+        let result = normalize(&json!("C:\\notes.txt"), &schema);
+        assert!(
+            result.is_err(),
+            "a pattern mismatch must not return Ok: {result:?}"
+        );
+        let ok = normalize(&json!("src/notes.txt"), &schema).expect("matching pattern");
+        assert_eq!(ok.value, json!("src/notes.txt"));
+    }
+
+    #[test]
+    fn local_ref_applies_the_target_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"n": {"$ref": "#/$defs/num"}},
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!({"n": "1"}), &schema).expect("local ref");
+        assert_eq!(repaired.value["n"], json!(1));
+    }
+
+    #[test]
+    fn nesting_limit_defaults_to_128_and_can_be_raised() {
+        let mut deep = json!(1);
+        for _ in 0..129 {
+            deep = json!([deep]);
+        }
+        let schema = json!({"type": "array"});
+        let err = normalize(&deep, &schema).expect_err("default cap");
+        assert!(err.to_string().contains("nested too deeply"), "{err}");
+
+        let mut options = RepairOptions::new();
+        options.max_depth = 200;
+        normalize_with(&deep, &schema, options).expect("raised cap");
+    }
+
+    #[test]
+    fn boolean_false_schema_rejects() {
+        let err = normalize(&json!("nope"), &json!(false)).expect_err("false schema");
+        assert!(err.to_string().contains("false"), "{err}");
+        let ok = normalize(&json!("nope"), &json!(true)).expect("true schema");
+        assert_eq!(ok.value, json!("nope"));
+        assert!(ok.rewrites.is_empty());
+    }
+
+    #[test]
+    fn caret_between_numbers_stays_unfixable() {
+        let outcome = repair_json("{n: 1^2}");
+        assert!(
+            matches!(outcome, RepairOutcome::Unfixable(_)),
+            "{outcome:?}"
+        );
+        match repair_json(r#"{"path":"C:\dir\a^\notes.txt"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["path"], "C:\\dir\\a^\\notes.txt");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn two_json_values_stay_unfixable() {
+        let outcome = repair_json(r#"{"a":1}{"b":2}"#);
+        assert!(
+            matches!(outcome, RepairOutcome::Unfixable(_)),
+            "{outcome:?}"
+        );
+        let mut options = RepairOptions::new();
+        options.leading_prose = true;
+        let with_option = repair_json_with(r#"{"a":1}{"b":2}"#, options);
+        assert!(
+            matches!(
+                with_option,
+                RepairOutcome::Unfixable(_) | RepairOutcome::Ambiguous(_)
+            ),
+            "{with_option:?}"
+        );
+    }
+
+    #[test]
+    fn default_repair_leaves_three_options_off() {
+        let prose = repair_json("Here is the call: {\"a\": 1}");
+        assert!(matches!(prose, RepairOutcome::Unfixable(_)), "{prose:?}");
+
+        let mut options = RepairOptions::new();
+        options.leading_prose = true;
+        match repair_json_with("Here is the call: {\"a\": 1}", options) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("{other:?}"),
+        }
+
+        let schema = json!({"type": "object", "properties": {"a": {"type": "object"}}});
+        let embedded = normalize(&json!({"a": "{\"b\": 1}"}), &schema).expect("default");
+        assert_eq!(embedded.value["a"], json!("{\"b\": 1}"));
+
+        let array_schema = json!({"type": "array"});
+        let wrapped = normalize(&json!("x"), &array_schema).expect("default wrap");
+        assert_eq!(wrapped.value, json!("x"));
+    }
+
+    #[test]
+    fn preview_keeps_a_windows_separator_in_a_complete_value() {
+        let preview = preview_args(r#"{"path":"src\notes.txt"}"#);
+        assert!(preview.complete);
+        let path = preview.value.expect("value")["path"]
+            .as_str()
+            .expect("path")
+            .to_string();
+        assert_eq!(path, "src\\notes.txt");
+
+        let open = preview_args(r#"{"path":"C:\dir\a^\notes"#);
+        assert!(open.value.is_none());
+        assert!(!open.complete);
+    }
+
+    #[test]
+    fn path_property_keeps_a_separator_and_a_prompt_keeps_the_escape() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "prompt": {"type": "string"}
+            }
+        });
+        let repaired = repair_args(&RepairRequest::new(
+            "read_file",
+            r#"{"path":"C:\nWhat.txt","prompt":"Q:\nWhat"}"#,
+            Some(&schema),
+        ))
+        .expect("schema");
+        assert_eq!(repaired.value["path"], "C:\\nWhat.txt");
+        assert_eq!(repaired.value["prompt"], "Q:\nWhat");
+    }
+
+    #[test]
+    fn unquoted_brace_in_a_path_does_not_take_the_object_closer() {
+        match repair_json("{path: C:\\dir\\a{file.txt\u{7d}") {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["path"], "C:\\dir\\a{file.txt");
+            }
+            other => panic!("{other:?}"),
+        }
+        match repair_json(r"{path: C:\dir\a{notes}.txt}") {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["path"], "C:\\dir\\a{notes}.txt");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_number_at_eof_stays_unfixable() {
+        let cut = repair_json("{a: 12");
+        assert!(matches!(cut, RepairOutcome::Unfixable(_)), "{cut:?}");
+        match repair_json("{a: 12 ") {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["a"], 12);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

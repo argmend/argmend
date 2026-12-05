@@ -15,6 +15,7 @@ categories = ["encoding"]
 readme = "README.md"
 
 [dependencies]
+regex = "1"
 serde_json = "1"
 thiserror = "2"
 
