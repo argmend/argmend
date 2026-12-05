@@ -948,12 +948,12 @@ fn panic_schema(index: u8) -> Value {
 }
 
 #[test]
-fn boolean_schema_is_not_applied() {
-    for schema in [json!(true), json!(false)] {
-        let repaired = normalize(&json!("1"), &schema).expect("boolean schema");
-        assert_eq!(repaired.value, json!("1"));
-        assert!(repaired.rewrites.is_empty());
-    }
+fn boolean_true_schema_is_unused_and_false_rejects() {
+    let repaired = normalize(&json!("1"), &json!(true)).expect("true schema");
+    assert_eq!(repaired.value, json!("1"));
+    assert!(repaired.rewrites.is_empty());
+    let err = normalize(&json!("1"), &json!(false)).expect_err("false schema");
+    assert!(err.to_string().contains("false"), "{err}");
 }
 
 #[test]
@@ -1051,10 +1051,12 @@ fn missing_required_on_an_object_stays() {
 }
 
 #[test]
-fn pattern_on_a_string_does_not_rewrite_it() {
+fn pattern_mismatch_is_an_error_and_a_match_stays() {
     let schema = json!({"type": "string", "pattern": "^a+$"});
-    let repaired = normalize(&json!("b"), &schema).expect("pattern");
-    assert_eq!(repaired.value, json!("b"));
+    let err = normalize(&json!("b"), &schema).expect_err("pattern");
+    assert!(err.to_string().contains("pattern"), "{err}");
+    let repaired = normalize(&json!("aa"), &schema).expect("match");
+    assert_eq!(repaired.value, json!("aa"));
     assert!(repaired.rewrites.is_empty());
 }
 
