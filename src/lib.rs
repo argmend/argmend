@@ -226,13 +226,15 @@ pub enum RepairError {
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
 /// unquoted path stay. A bare `0x10` still becomes 16.
 /// A sentence after one object or array is removed, as in `{"a": 1}`
-/// followed by `Done.`. A hostname or a filename is not that sentence.
+/// followed by `Done.`. A hostname, a filename, a relative path such as
+/// `./notes.txt`, and a single-quoted string are not that sentence.
 /// The same sentence before the value, as in
 /// `Here is the call: {"a": 1}`, stays unfixable. A markdown fence that
 /// starts the input is unwrapped. A word before that fence stays unfixable.
 /// A `<tool_call>` tag around the value stays unfixable. A second JSON value
 /// stays unfixable. [`repair_json_with`] can take one object or array after
-/// that prose or tag. Two JSON values are still not guessed. An extra `}`
+/// that prose or tag. Two JSON values are still not guessed. A string or a
+/// number beside that tag is a second value too. An extra `}`
 /// or `]` stays unfixable. A missing inner closer is
 /// inserted when the outer closer is present. A number that is the last
 /// character stays unfixable. Whitespace after that number closes the container.
@@ -4657,6 +4659,60 @@ mod tests {
         match repair_json("{\"a\": 1}\nThanks") {
             RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
             other => panic!("Thanks is still prose -> {other:?}"),
+        }
+        match repair_json("{\"a\": 1} ... done") {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("ellipsis is still prose -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_path_or_quoted_string_after_json_is_not_prose() {
+        for raw in [
+            "{\"a\":1} ./notes.txt",
+            "{\"a\":1} ../temp\\a.txt",
+            "{\"a\":1} .\\notes.txt",
+            "{\"a\":1} 'hello'",
+            "```json\n{\"a\": 1}\n```\n./notes.txt",
+            "```json\n{\"a\": 1}\n```\n../temp\\a.txt",
+            "```json\n{\"a\": 1}\n```\n.\\notes.txt",
+            "```json\n{\"a\": 1}\n```\n'hello'",
+        ] {
+            let outcome = repair_json(raw);
+            assert!(
+                matches!(outcome, RepairOutcome::Unfixable(_)),
+                "{raw:?} -> {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_prose_does_not_drop_a_second_literal() {
+        let mut options = RepairOptions::new();
+        options.leading_prose = true;
+        for raw in [
+            "<tool_call>{\"a\":1}</tool_call> \"b\"",
+            "<tool_call>{\"a\":1}</tool_call> 2",
+            "<tool_call>{\"a\":1}</tool_call> true",
+            "\"b\" <tool_call>{\"a\":1}</tool_call>",
+            "2 <tool_call>{\"a\":1}</tool_call>",
+        ] {
+            let outcome = repair_json_with(raw, options);
+            assert!(
+                matches!(
+                    outcome,
+                    RepairOutcome::Unfixable(_) | RepairOutcome::Ambiguous(_)
+                ),
+                "{raw:?} -> {outcome:?}"
+            );
+        }
+        match repair_json_with("<tool_call>{\"a\":1}</tool_call>", options) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("tool call alone -> {other:?}"),
+        }
+        match repair_json_with("<tool_call>{\"a\":1}</tool_call>\nDone.", options) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("Done. after a tool call -> {other:?}"),
         }
     }
 

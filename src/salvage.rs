@@ -85,7 +85,18 @@ fn suffix_is_only_prose(tail: &str) -> bool {
         return false;
     };
     if first.is_ascii_digit()
-        || matches!(first, '"' | '-' | '+' | ';' | ',' | ':' | '/' | '}' | ']')
+        || matches!(
+            first,
+            '"' | '\'' | '-' | '+' | ';' | ',' | ':' | '/' | '}' | ']'
+        )
+    {
+        return false;
+    }
+    // `./notes.txt` and `..\a.txt` are file names. `... done` is still a sentence.
+    if rest.starts_with("./")
+        || rest.starts_with(".\\")
+        || rest.starts_with("../")
+        || rest.starts_with("..\\")
     {
         return false;
     }
@@ -307,14 +318,14 @@ fn tool_call_body(text: &str) -> Result<Option<String>, RepairError> {
     let Some(first) = text.find(OPEN) else {
         return Ok(None);
     };
-    if has_json_start(&text[..first]) || text[first + OPEN.len()..].contains(OPEN) {
+    if has_another_json_value(&text[..first]) || text[first + OPEN.len()..].contains(OPEN) {
         return Err(RepairError::Ambiguous("more than one JSON value".into()));
     }
     let rest = &text[first + OPEN.len()..];
     let Some(end) = rest.find(CLOSE) else {
         return Ok(None);
     };
-    if has_json_start(&rest[end + CLOSE.len()..]) {
+    if has_another_json_value(&rest[end + CLOSE.len()..]) {
         return Err(RepairError::Ambiguous("more than one JSON value".into()));
     }
     Ok(Some(rest[..end].trim().to_string()))
@@ -322,6 +333,31 @@ fn tool_call_body(text: &str) -> Result<Option<String>, RepairError> {
 
 fn has_json_start(text: &str) -> bool {
     text.contains('{') || text.contains('[') || text.contains("```")
+}
+
+/// A second object, array, fence, string, number, or literal.
+/// A sentence such as `Done.` is not one of those values.
+fn has_another_json_value(text: &str) -> bool {
+    if has_json_start(text) {
+        return true;
+    }
+    let rest = text.trim();
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    if first == '"' || first == '\'' || first.is_ascii_digit() {
+        return true;
+    }
+    if matches!(first, '-' | '+') && rest.chars().nth(1).is_some_and(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    let word_end = rest
+        .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .unwrap_or(rest.len());
+    matches!(
+        &rest[..word_end],
+        "true" | "false" | "null" | "True" | "False" | "None" | "undefined" | "NaN" | "Infinity"
+    )
 }
 
 fn leading_json_start(text: &str) -> Option<usize> {
