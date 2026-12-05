@@ -2119,6 +2119,27 @@ fn is_relative_path_body(body: &[char]) -> bool {
     relative_quoted_end(body, 0) == Some(body.len())
 }
 
+/// A decoded string whose JSON short escape was a Windows separator.
+/// A drive letter and a UNC prefix are checked before substitution.
+/// A relative path is checked after each control is put back as `\`.
+pub(crate) fn path_controls_are_separators(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() >= 2 && chars[0].is_ascii_alphabetic() && chars[1] == ':' {
+        return true;
+    }
+    if chars.len() >= 2 && chars[0] == '\\' && chars[1] == '\\' {
+        return true;
+    }
+    let substituted: Vec<char> = chars
+        .into_iter()
+        .map(|ch| match ch {
+            '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}' => '\\',
+            other => other,
+        })
+        .collect();
+    is_relative_path_body(&substituted)
+}
+
 fn embedded_relative_mask(body: &[char]) -> Vec<bool> {
     let mut mask = vec![false; body.len()];
     let mut index = 0;

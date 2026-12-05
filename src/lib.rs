@@ -570,7 +570,9 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 ///
 /// A string property named `path`, `file`, `file_path`, `filepath`, or
 /// `path_name` keeps a Windows separator. Another string property keeps a
-/// one-letter label escape such as `Q:\nWhat`.
+/// one-letter label escape such as `Q:\nWhat`. A decoded newline in a UNC
+/// path or a relative path is put back the same way. A newline in text that
+/// is not one of those paths stays a newline.
 ///
 /// A JSON boolean schema `true` returns the value unchanged. `false` is an
 /// error. A string is not parsed again when the schema asks for an object or
@@ -4377,6 +4379,50 @@ mod tests {
         .expect("schema");
         assert_eq!(repaired.value["path"], "C:\\nWhat.txt");
         assert_eq!(repaired.value["prompt"], "Q:\nWhat");
+    }
+
+    #[test]
+    fn path_property_normalize_keeps_unc_and_relative_separators() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "file": {"type": "string"},
+                "prompt": {"type": "string"}
+            }
+        });
+        let unc: serde_json::Value =
+            serde_json::from_str(r#"{"path":"\\\\server\nshare","prompt":"Q:\nWhat"}"#)
+                .expect("unc json");
+        let repaired = normalize(&unc, &schema).expect("unc");
+        assert_eq!(repaired.value["path"], "\\\\server\\nshare");
+        assert_eq!(repaired.value["prompt"], "Q:\nWhat");
+
+        let relative: serde_json::Value =
+            serde_json::from_str(r#"{"path":"src\nnotes.txt"}"#).expect("relative json");
+        let repaired = normalize(&relative, &schema).expect("relative");
+        assert_eq!(repaired.value["path"], "src\\nnotes.txt");
+
+        let dot: serde_json::Value =
+            serde_json::from_str(r#"{"path":".\nnotes.txt"}"#).expect("dot json");
+        assert_eq!(
+            normalize(&dot, &schema).expect("dot").value["path"],
+            ".\\nnotes.txt"
+        );
+
+        let tab: serde_json::Value =
+            serde_json::from_str(r#"{"file":"src\tfile.txt"}"#).expect("tab json");
+        assert_eq!(
+            normalize(&tab, &schema).expect("tab").value["file"],
+            "src\\tfile.txt"
+        );
+
+        let prose: serde_json::Value =
+            serde_json::from_str(r#"{"path":"hello\nworld"}"#).expect("prose json");
+        assert_eq!(
+            normalize(&prose, &schema).expect("prose").value["path"],
+            "hello\nworld"
+        );
     }
 
     #[test]
