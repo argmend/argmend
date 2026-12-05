@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0](https://github.com/argmend/argmend/compare/v0.4.4...v0.5.0) (2026-12-05)
+
+
+### Features
+
+* repair Windows paths and schema gaps from the open issues ([#261](https://github.com/argmend/argmend/issues/261)) ([24739e4](https://github.com/argmend/argmend/commit/24739e4f3c265ec0a744be71a4b7005886e4aed0)), closes [#246](https://github.com/argmend/argmend/issues/246) [#247](https://github.com/argmend/argmend/issues/247) [#248](https://github.com/argmend/argmend/issues/248) [#249](https://github.com/argmend/argmend/issues/249) [#250](https://github.com/argmend/argmend/issues/250) [#251](https://github.com/argmend/argmend/issues/251) [#252](https://github.com/argmend/argmend/issues/252) [#253](https://github.com/argmend/argmend/issues/253) [#254](https://github.com/argmend/argmend/issues/254) [#255](https://github.com/argmend/argmend/issues/255) [#256](https://github.com/argmend/argmend/issues/256) [#257](https://github.com/argmend/argmend/issues/257) [#258](https://github.com/argmend/argmend/issues/258) [#259](https://github.com/argmend/argmend/issues/259) [#260](https://github.com/argmend/argmend/issues/260)
+
+
+### Bug Fixes
+
+* keep a UNC or root path after one JSON value ([#264](https://github.com/argmend/argmend/issues/264)) ([4a06921](https://github.com/argmend/argmend/commit/4a069216b9610705a6601baa12602160cfd970e5))
+* keep path separators and a second JSON value ([#263](https://github.com/argmend/argmend/issues/263)) ([cc0d059](https://github.com/argmend/argmend/commit/cc0d05946d9cf5b2a32ca93fe6df4de92e2ba465))
+
 ## [0.4.4](https://github.com/argmend/argmend/compare/v0.4.3...v0.4.4) (2026-12-04)
 
 
