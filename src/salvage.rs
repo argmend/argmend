@@ -100,6 +100,10 @@ fn suffix_is_only_prose(tail: &str) -> bool {
     {
         return false;
     }
+    // `\notes.txt` and `\\server\share` are paths. A sentence does not start with `\`.
+    if rest.starts_with('\\') {
+        return false;
+    }
     let word_end = rest
         .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
         .unwrap_or(rest.len());

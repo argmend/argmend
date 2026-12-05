@@ -226,8 +226,9 @@ pub enum RepairError {
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
 /// unquoted path stay. A bare `0x10` still becomes 16.
 /// A sentence after one object or array is removed, as in `{"a": 1}`
-/// followed by `Done.`. A hostname, a filename, a relative path such as
-/// `./notes.txt`, and a single-quoted string are not that sentence.
+/// followed by `Done.`. A hostname, a filename, a UNC path, a root path
+/// such as `\notes.txt`, a relative path such as `./notes.txt`, and a
+/// single-quoted string are not that sentence.
 /// The same sentence before the value, as in
 /// `Here is the call: {"a": 1}`, stays unfixable. A markdown fence that
 /// starts the input is unwrapped. A word before that fence stays unfixable.
@@ -4697,6 +4698,12 @@ mod tests {
             "```json\n{\"a\": 1}\n```\n../temp\\a.txt",
             "```json\n{\"a\": 1}\n```\n.\\notes.txt",
             "```json\n{\"a\": 1}\n```\n'hello'",
+            "{\"a\":1} \\notes.txt",
+            "{\"a\":1} \\\\server\\share",
+            "{\"a\":1} \\nnotes.txt",
+            "```json\n{\"a\": 1}\n```\n\\notes.txt",
+            "```json\n{\"a\": 1}\n```\n\\\\server\\share",
+            "{a: {b: 1} \\\\server\\share",
         ] {
             let outcome = repair_json(raw);
             assert!(
