@@ -33,7 +33,9 @@ pub(crate) const NORMALIZE_DEPTH_LIMIT: usize = 128;
 /// leaves [`RepairOptions::wrap_scalar`] off. [`normalize_with`] takes
 /// the same switches. Path backslashes, alias renames, and truncation
 /// stay on unless the caller turns them off. A local `#/$defs` or
-/// `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`,
+/// `#/definitions` ref is resolved. `$defs`, `definitions`, and annotation
+/// keys other than `const` and `enum` do not count as sibling keywords.
+/// Any other `$ref`, and `$dynamicRef`,
 /// are not. They do not veto a sibling `type`, and
 /// they do not hide a sibling bound such as `maximum`.
 ///
@@ -3249,8 +3251,21 @@ fn pattern_mismatch(schema: &Value, value: &Value) -> Result<(), RepairError> {
 }
 
 /// Replace a schema that is only `{"$ref":"#/$defs/name"}` or
-/// `#/definitions/name`. A missing target, a remote ref, and a ref with
-/// sibling keywords stay as they are, so a sibling `maximum` still applies.
+/// `#/definitions/name`, or that same ref plus `$defs`, `definitions`,
+/// or annotation keys other than `const` and `enum`. A missing target,
+/// a remote ref, and a ref with a real sibling keyword stay as they are,
+/// so a sibling `maximum` still applies.
+fn ref_siblings_are_ignorable(map: &Map<String, Value>) -> bool {
+    map.contains_key("$ref")
+        && map
+            .iter()
+            .all(|(key, _)| key == "$ref" || ignorable_ref_sibling(key))
+}
+
+fn ignorable_ref_sibling(key: &str) -> bool {
+    is_schema_annotation(key) && key != "const" && key != "enum"
+}
+
 fn inline_local_refs(resolved: &Value, root: &Value) -> Value {
     let mut owned = resolved.clone();
     inline_refs(&mut owned, root, resolved, 0);
@@ -3269,7 +3284,7 @@ fn inline_refs(node: &mut Value, root: &Value, resolved: &Value, depth: usize) {
     }
     let reference = node
         .as_object()
-        .filter(|map| map.len() == 1)
+        .filter(|map| ref_siblings_are_ignorable(map))
         .and_then(|map| map.get("$ref"))
         .and_then(Value::as_str)
         .map(str::to_string);

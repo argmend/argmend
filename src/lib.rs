@@ -4503,6 +4503,47 @@ mod tests {
     }
 
     #[test]
+    fn local_ref_ignores_defs_and_annotations() {
+        let rooted = json!({
+            "$defs": {"num": {"type": "integer"}},
+            "$ref": "#/$defs/num"
+        });
+        let repaired = normalize(&json!("1"), &rooted).expect("defs beside ref");
+        assert_eq!(repaired.value, json!(1));
+
+        let commented = json!({
+            "type": "object",
+            "properties": {"n": {"$ref": "#/$defs/num", "$comment": "n"}},
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!({"n": "1"}), &commented).expect("comment beside ref");
+        assert_eq!(repaired.value["n"], json!(1));
+
+        let drafted = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$ref": "#/$defs/num",
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!("1"), &drafted).expect("schema beside ref");
+        assert_eq!(repaired.value, json!(1));
+
+        let bounded = json!({
+            "$ref": "#/$defs/num",
+            "maximum": 10,
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!("11"), &bounded).expect("maximum blocks inline");
+        assert_eq!(repaired.value, json!("11"));
+
+        let missing = json!({
+            "$ref": "#/$defs/num",
+            "$defs": {}
+        });
+        let repaired = normalize(&json!("1"), &missing).expect("missing target");
+        assert_eq!(repaired.value, json!("1"));
+    }
+
+    #[test]
     fn local_ref_applies_the_target_schema() {
         let schema = json!({
             "type": "object",
