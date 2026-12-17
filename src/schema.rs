@@ -5,6 +5,7 @@
 //! not accept or reject the original value. See that function for the
 //! keywords this crate leaves unused.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
@@ -2041,8 +2042,9 @@ fn violates_property_names(schema: &Value, value: &Value) -> bool {
 }
 
 /// Each object key must satisfy `propertyNames`.
-/// A keyword this crate cannot evaluate is named. A length check that
-/// failed keeps the outside-schema sentence.
+/// A keyword this crate cannot evaluate is named. A direct `pattern`
+/// is matched, and a miss keeps the outside-schema sentence. A length
+/// check that failed keeps that sentence too.
 fn property_names_refusal(schema: &Value, value: &Value) -> Option<String> {
     let obj = value.as_object()?;
     let schema = schema_view(schema);
@@ -2055,9 +2057,28 @@ fn property_names_refusal(schema: &Value, value: &Value) -> Option<String> {
     if let Some(keyword) = unevaluable_name_keyword(names) {
         return Some(format!("propertyNames {keyword} was not evaluated"));
     }
+    let judged = if let Some(pattern) = names.get("pattern").and_then(Value::as_str) {
+        let expression = match regex::Regex::new(pattern) {
+            Ok(expression) => expression,
+            Err(_) => return Some("propertyNames pattern was not evaluated".to_string()),
+        };
+        if obj.keys().any(|key| !expression.is_match(key)) {
+            return Some("coerced value has a property name outside the schema".to_string());
+        }
+        // `branch_accepts` treats a typeless `pattern` as unchecked, so a
+        // hit would fail every name. Drop that key. Length and the other
+        // keywords still run.
+        let mut owned = names.clone();
+        if let Some(map) = owned.as_object_mut() {
+            map.remove("pattern");
+        }
+        Cow::Owned(owned)
+    } else {
+        Cow::Borrowed(names)
+    };
     let outside = obj
         .keys()
-        .any(|key| !branch_accepts(names, &Value::String(key.clone())));
+        .any(|key| !branch_accepts(judged.as_ref(), &Value::String(key.clone())));
     if outside {
         Some("coerced value has a property name outside the schema".to_string())
     } else {
@@ -2065,9 +2086,20 @@ fn property_names_refusal(schema: &Value, value: &Value) -> Option<String> {
     }
 }
 
+/// A direct `pattern` is matched later. A `pattern` under `not` is not.
 fn unevaluable_name_keyword(schema: &Value) -> Option<&str> {
+    unevaluable_name_keyword_at(schema, true)
+}
+
+fn unevaluable_name_keyword_at(schema: &Value, direct: bool) -> Option<&str> {
     let map = schema.as_object()?;
     for (key, child) in map {
+        if key == "pattern" {
+            if direct {
+                continue;
+            }
+            return Some("pattern");
+        }
         let checked = matches!(
             key.as_str(),
             "type"
@@ -2086,7 +2118,7 @@ fn unevaluable_name_keyword(schema: &Value) -> Option<&str> {
             return Some(key.as_str());
         }
         if key == "not"
-            && let Some(inner) = unevaluable_name_keyword(child)
+            && let Some(inner) = unevaluable_name_keyword_at(child, false)
         {
             return Some(inner);
         }
