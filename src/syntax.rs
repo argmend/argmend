@@ -1759,7 +1759,9 @@ fn is_quoted_path_char(ch: char) -> bool {
 /// `C:` followed by `/` or `\` is not a new key. `{a: 1}` stays a key
 /// and a number. A space ends the path when the next word is a key.
 pub(crate) fn quote_unquoted_paths(s: &str) -> String {
-    if !s.contains(':') && !s.contains('\\') {
+    // `//server/share` has neither `:` nor `\`, and it is still a path
+    // when it follows `[`.
+    if !s.contains(':') && !s.contains('\\') && !s.contains("//") {
         return s.to_string();
     }
     let chars: Vec<char> = s.chars().collect();
@@ -1807,7 +1809,8 @@ fn unquoted_path_end(chars: &[char], index: usize) -> Option<usize> {
     let end = drive_path_end(chars, index)
         .or_else(|| unc_path_end(chars, index))
         .or_else(|| url_path_end(chars, index))
-        .or_else(|| relative_unquoted_end(chars, index))?;
+        .or_else(|| relative_unquoted_end(chars, index))
+        .or_else(|| forward_unc_end(chars, index))?;
     (end > index).then_some(end)
 }
 
@@ -1887,17 +1890,43 @@ fn label_escape_end(chars: &[char], index: usize) -> Option<usize> {
     (end > index).then_some(end)
 }
 
+/// Third character of `\\server`, `\\?\`, and `\\.\`.
+fn is_unc_prefix_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '?' || ch == '.'
+}
+
 fn unc_path_end(chars: &[char], index: usize) -> Option<usize> {
     if chars.get(index) != Some(&'\\') || chars.get(index + 1) != Some(&'\\') {
         return None;
     }
     if !chars
         .get(index + 2)
-        .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        .is_some_and(|ch| is_unc_prefix_char(*ch))
     {
         return None;
     }
     Some(consume_unquoted_path(chars, index))
+}
+
+/// `//server/...` and `//?/C:/...` in value position. A later `/` is
+/// required, so `{a://note}` stays a comment. `{a: // note}` does not start.
+fn forward_unc_end(chars: &[char], index: usize) -> Option<usize> {
+    if chars.get(index) != Some(&'/') || chars.get(index + 1) != Some(&'/') {
+        return None;
+    }
+    let third = chars.get(index + 2).copied()?;
+    if !is_unc_prefix_char(third) {
+        return None;
+    }
+    if !path_value_position(chars, index) {
+        return None;
+    }
+    let end = consume_unquoted_path(chars, index);
+    let body = chars.get(index + 2..end)?;
+    if !body.contains(&'/') {
+        return None;
+    }
+    Some(end)
 }
 
 fn url_path_end(chars: &[char], index: usize) -> Option<usize> {
@@ -2086,13 +2115,14 @@ fn unquoted_path_continues(chars: &[char], index: usize) -> bool {
     if index >= chars.len() || !is_unquoted_path_char(chars[index]) {
         return false;
     }
-    // `\\server\share` after a space is the next path, not more of this one.
-    // A drive letter is already refused below, because `C:` looks like a key.
+    // `\\server\share`, `\\?\`, and `\\.\` after a space are the next path,
+    // not more of this one. A drive letter is already refused below,
+    // because `C:` looks like a key.
     if chars.get(index) == Some(&'\\')
         && chars.get(index + 1) == Some(&'\\')
         && chars
             .get(index + 2)
-            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            .is_some_and(|ch| is_unc_prefix_char(*ch))
     {
         return false;
     }
@@ -2130,7 +2160,8 @@ fn path_token_end_from(chars: &[char], index: usize) -> Option<usize> {
     let end = drive_path_end(chars, start)
         .or_else(|| unc_path_end(chars, start))
         .or_else(|| url_path_end(chars, start))
-        .or_else(|| relative_unquoted_end(chars, start))?;
+        .or_else(|| relative_unquoted_end(chars, start))
+        .or_else(|| forward_unc_end(chars, start))?;
     (end > index).then_some(end)
 }
 
@@ -3590,8 +3621,9 @@ pub(crate) fn remove_trailing_commas(s: &str) -> String {
 /// digit stays in the value. Any other `'` closes the string, and an
 /// unclosed string does not gain a closer. Quote repair runs after this
 /// stage, so `//` inside `'http://example.com'` is part of the value.
-/// `http://` and a drive `C://` keep their slashes. `{a: // note}` is
-/// still a comment.
+/// `http://` and a drive `C://` keep their slashes. An unquoted
+/// `//server/...` or `//?/...` value is not a comment. `{a: // note}`
+/// is still a comment.
 /// A `#` inside a string is also kept. Curly double quotes are skipped
 /// the same way, because quote normalization runs later. Curly single
 /// quotes are not strings.
@@ -3723,6 +3755,14 @@ pub(crate) fn strip_json_comments(s: &str) -> String {
             }
             '/' if i + 1 < len => {
                 if chars[i + 1] == '/' && comment_can_start(&chars, i) {
+                    // Copy the value. Do not skip to the newline.
+                    if let Some(end) = forward_unc_end(&chars, i) {
+                        for ch in &chars[i..end] {
+                            out.push(*ch);
+                        }
+                        i = end;
+                        continue;
+                    }
                     if path_token_end_from(&chars, i).is_some() {
                         out.push(chars[i]);
                         i += 1;

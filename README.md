@@ -133,6 +133,8 @@ That rename is refused, and the result is ambiguous, when:
 
 `x-aliases` adds names for one property. A `content` property with `"x-aliases": ["text"]` turns `{"text": "hi"}` into `{"content": "hi"}`. The note is `renamed text to content`. The same three refusals apply. The alias and the real key with different values are also ambiguous.
 
+An unquoted `\\?\`, `\\.\`, `//server/`, or `//?/` path is quoted as one string, and `//` without a later slash is still a comment.
+
 ## Turning a repair off
 
 `RepairRequest::new` keeps path, alias, and truncation repairs on. `embedded_json`, `leading_prose`, and `wrap_scalar` stay off. Build `RepairOptions::new`, set one field, and pass it to `with_options`. Pass the same options to `repair_json_with`.
