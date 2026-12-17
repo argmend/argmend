@@ -9,7 +9,7 @@ updates:
     labels:
       - dependencies
     commit-message:
-      prefix: "deps"
+      prefix: "build"
     groups:
       cargo-minor-patch:
         patterns:
