@@ -23,7 +23,8 @@ pub(crate) const NORMALIZE_DEPTH_LIMIT: usize = 128;
 /// `Ok` means this crate produced a value. It does not mean the schema
 /// accepts that value. An unchanged value can still miss `required`, fail
 /// `format`, or depend on an unresolved `$ref`. A `pattern` mismatch is an
-/// error, and `format` is still not evaluated.
+/// error, including inside `oneOf`, `anyOf`, `allOf`, `if`, `not`, and
+/// `contains`, and `format` is still not evaluated.
 ///
 /// A JSON boolean schema `true` returns the value unchanged. `false` is an
 /// error. A string whose text is JSON stays a string when
@@ -119,10 +120,17 @@ fn normalize_child(
         _ => {}
     }
     pattern_mismatch(schema, value)?;
+    // A compile failure under `not` or `contains` is an error on both the
+    // unchanged path and a path that would otherwise coerce.
+    invalid_applicator_pattern(schema)?;
     // A tool wrapper stores the schema under `parameters`. A node that
     // already has a schema keyword is the schema, so that key is left alone.
     let schema = schema_view(schema);
     let (next, rewrites) = normalize_known(value, schema, options)?;
+    // `if_then_else` cannot put a probe error in `Ok(None)`. An unchanged
+    // string still has to be checked, including when `then` and `else`
+    // were both absent and the probe never ran.
+    deferred_if_pattern(schema, &next)?;
     if next != *value || !rewrites.is_empty() {
         if let Some(reason) = applicator_field_failure(schema, value, &next) {
             return Err(RepairError::Ambiguous(reason));
@@ -186,8 +194,99 @@ fn normalize_child(
         if let Some(reason) = property_names_refusal(schema, &next) {
             return Err(RepairError::Ambiguous(reason));
         }
+    } else {
+        // A typed pattern under `not` or `contains` is not a rewrite, so the
+        // checks above never see it. Compile before those bools: a failure
+        // and a real miss are different messages.
+        unchanged_not_pattern(schema, &next)?;
+        unchanged_contains_pattern(schema, &next)?;
     }
     Ok((next, rewrites))
+}
+
+/// Re-check a typed `if` pattern when the value is still a string.
+/// `else` absent returns a miss or `pattern was not evaluated`.
+/// `else` present returns only `pattern was not evaluated`.
+/// A compiled miss with `else` was already the else arm.
+fn deferred_if_pattern(schema: &Value, next: &Value) -> Result<(), RepairError> {
+    if !next.is_string() {
+        return Ok(());
+    }
+    let Some(if_schema) = schema.get("if") else {
+        return Ok(());
+    };
+    let Err(err) = pattern_mismatch(if_schema, next) else {
+        return Ok(());
+    };
+    if schema.get("else").is_some() && !is_invalid_pattern(&err) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+fn is_pattern_miss(err: &RepairError) -> bool {
+    matches!(err, RepairError::Ambiguous(message) if message == "value does not match pattern")
+}
+
+fn is_invalid_pattern(err: &RepairError) -> bool {
+    matches!(err, RepairError::Ambiguous(message) if message == "pattern was not evaluated")
+}
+
+fn invalid_applicator_pattern(schema: &Value) -> Result<(), RepairError> {
+    for key in ["not", "contains"] {
+        let Some(child) = schema.get(key) else {
+            continue;
+        };
+        if typed_pattern_failed(child) {
+            return Err(RepairError::Ambiguous("pattern was not evaluated".into()));
+        }
+    }
+    Ok(())
+}
+
+fn unchanged_not_pattern(schema: &Value, value: &Value) -> Result<(), RepairError> {
+    let Some(not_schema) = schema.get("not") else {
+        return Ok(());
+    };
+    if !has_typed_string_pattern(not_schema) {
+        return Ok(());
+    }
+    if typed_pattern_failed(not_schema) {
+        return Err(RepairError::Ambiguous("pattern was not evaluated".into()));
+    }
+    if violates_not(schema, value) {
+        return Err(RepairError::Ambiguous(
+            "coerced value is excluded by not".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn unchanged_contains_pattern(schema: &Value, value: &Value) -> Result<(), RepairError> {
+    let Some(contains) = schema.get("contains").filter(|slot| slot.is_object()) else {
+        return Ok(());
+    };
+    if !has_typed_string_pattern(contains) {
+        return Ok(());
+    }
+    if typed_pattern_failed(contains) {
+        return Err(RepairError::Ambiguous("pattern was not evaluated".into()));
+    }
+    if let Some(reason) = contains_refusal(schema, value) {
+        return Err(RepairError::Ambiguous(reason.into()));
+    }
+    Ok(())
+}
+
+/// `true` when `schema` owns a `type: string` pattern that `Regex::new` rejects.
+fn typed_pattern_failed(schema: &Value) -> bool {
+    if !has_typed_string_pattern(schema) {
+        return false;
+    }
+    let Some(pattern) = schema.get("pattern").and_then(Value::as_str) else {
+        return false;
+    };
+    regex::Regex::new(pattern).is_err()
 }
 
 /// One JSON string becomes an object or array when the schema asks for
@@ -421,6 +520,14 @@ fn dependent_object_schemas(schema: &Value) -> Vec<(&str, &Value)> {
 /// When `if` matches, apply `then`. Otherwise apply `else`.
 /// The `then` result must still match `if`.
 /// A refusing `if` probe does not match, so `else` still runs.
+/// A typed pattern miss is that refusal when `else` is present, so `else`
+/// runs and an outer non-string type can still coerce. The miss is an
+/// error only when `else` is absent and the value is still a string after
+/// that coercion. `Ok(None)` does not carry the error. The second look is
+/// [`deferred_if_pattern`] in [`normalize_child`]. This function returns
+/// before the probe when `then` and `else` are both absent.
+/// An invalid pattern (`pattern was not evaluated`) is an error when the
+/// value is still a string. It does not select `else`.
 /// `allOf`, `oneOf`, `anyOf`, and a nested `if` are part of that answer
 /// for `if`, `then`, and `else`. [`branch_accepts`] does not enter them,
 /// so those checks use [`settled`].
@@ -453,42 +560,85 @@ fn if_then_else(
     {
         return Ok(None);
     }
-    let if_hit = match normalize_child(value, if_schema, options) {
+    let probe = match normalize_child(value, if_schema, options) {
         Ok((probed, probe_rewrites)) if accepts_with_applicators(if_schema, &probed) => {
-            Some((probed, probe_rewrites))
+            IfProbe::Hit(probed, probe_rewrites)
         }
-        _ => None,
+        Err(err) if is_pattern_miss(&err) || is_invalid_pattern(&err) => IfProbe::Pattern(err),
+        _ => IfProbe::Miss,
     };
-    if let Some((probed, probe_rewrites)) = if_hit {
-        let Some(then_schema) = then_schema else {
-            if probed == *value && probe_rewrites.is_empty() {
+    match probe {
+        IfProbe::Hit(probed, probe_rewrites) => {
+            let Some(then_schema) = then_schema else {
+                if probed == *value && probe_rewrites.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some((probed, probe_rewrites)));
+            };
+            let (next, more) = match normalize_child(&probed, then_schema, options) {
+                Ok(pair) => pair,
+                Err(err) => return discard_conditional_error(value, schema, true, err, options),
+            };
+            let coerced = probed != *value || !probe_rewrites.is_empty();
+            if !accepts_with_applicators(then_schema, &next) && coerced {
+                // The `if` probe already coerced, so `then` did not see the original value.
+                if let Err(err) = normalize_child(value, then_schema, options) {
+                    return discard_conditional_error(value, schema, true, err, options);
+                }
+            }
+            if !accepts_with_applicators(if_schema, &next)
+                || !accepts_with_applicators(then_schema, &next)
+            {
                 return Ok(None);
             }
-            return Ok(Some((probed, probe_rewrites)));
-        };
-        let (next, more) = match normalize_child(&probed, then_schema, options) {
-            Ok(pair) => pair,
-            Err(err) => return discard_conditional_error(value, schema, true, err, options),
-        };
-        let coerced = probed != *value || !probe_rewrites.is_empty();
-        if !accepts_with_applicators(then_schema, &next) && coerced {
-            // The `if` probe already coerced, so `then` did not see the original value.
-            if let Err(err) = normalize_child(value, then_schema, options) {
-                return discard_conditional_error(value, schema, true, err, options);
+            let mut rewrites = probe_rewrites;
+            rewrites.extend(more);
+            if next == *value && rewrites.is_empty() {
+                return Ok(None);
             }
+            Ok(Some((next, rewrites)))
         }
-        if !accepts_with_applicators(if_schema, &next)
-            || !accepts_with_applicators(then_schema, &next)
-        {
-            return Ok(None);
-        }
-        let mut rewrites = probe_rewrites;
-        rewrites.extend(more);
-        if next == *value && rewrites.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some((next, rewrites)));
+        IfProbe::Pattern(err) => match pattern_probe_action(schema, &err) {
+            IfPattern::Error => Err(err),
+            IfPattern::Coerce => Ok(None),
+            IfPattern::ElseArm => apply_else(value, schema, else_schema, options),
+        },
+        IfProbe::Miss => apply_else(value, schema, else_schema, options),
     }
+}
+
+enum IfProbe {
+    Hit(Value, Vec<Rewrite>),
+    Pattern(RepairError),
+    Miss,
+}
+
+enum IfPattern {
+    Error,
+    Coerce,
+    ElseArm,
+}
+
+/// A compiled miss with `else` runs that arm. A non-string outer type
+/// coerces first, so `else` does not replace that coercion. Any other
+/// pattern result is an error. An invalid pattern does not select `else`.
+fn pattern_probe_action(schema: &Value, err: &RepairError) -> IfPattern {
+    let types = schema_type_names(schema);
+    if !types.is_empty() && !types.contains(&"string") {
+        return IfPattern::Coerce;
+    }
+    if schema.get("else").is_some() && is_pattern_miss(err) {
+        return IfPattern::ElseArm;
+    }
+    IfPattern::Error
+}
+
+fn apply_else(
+    value: &Value,
+    schema: &Value,
+    else_schema: Option<&Value>,
+    options: RepairOptions,
+) -> Result<Option<(Value, Vec<Rewrite>)>, RepairError> {
     let Some(else_schema) = else_schema else {
         return Ok(None);
     };
@@ -576,6 +726,17 @@ fn all_of(
             if coerced || changed {
                 return Err(RepairError::Ambiguous(schema_rejection(branch, &next)));
             }
+            // A lone `{minLength}` miss stays Ok. A typed string pattern in
+            // this `allOf` makes that length miss an error, and a later
+            // pattern branch still has to run.
+            if branches.iter().any(has_typed_string_pattern) {
+                if violates_length(branch, &next) {
+                    return Err(RepairError::Ambiguous(
+                        "coerced value is outside the schema length".into(),
+                    ));
+                }
+                continue;
+            }
             return Ok(None);
         }
         coerced |= changed;
@@ -587,6 +748,14 @@ fn all_of(
         if next != current || !branch_accepts(branch, &next) {
             if coerced || next != current {
                 return Err(RepairError::Ambiguous(schema_rejection(branch, &next)));
+            }
+            if branches.iter().any(has_typed_string_pattern) {
+                if violates_length(branch, &next) {
+                    return Err(RepairError::Ambiguous(
+                        "coerced value is outside the schema length".into(),
+                    ));
+                }
+                continue;
             }
             return Ok(None);
         }
@@ -673,6 +842,7 @@ fn violates_not(schema: &Value, value: &Value) -> bool {
 
 fn not_is_checkable(schema: &Value) -> bool {
     schema.get("type").is_some()
+        || has_typed_string_pattern(schema)
         || schema.get("const").is_some()
         || schema.get("enum").is_some()
         || schema.get("properties").is_some()
@@ -1730,6 +1900,11 @@ fn branch_accepts(schema: &Value, value: &Value) -> bool {
     if value.is_string() && unchecked_string_keyword(schema) {
         return false;
     }
+    // A typed miss and a compile failure both reject the branch.
+    // `not`, `contains`, and the `if` probe keep the message themselves.
+    if pattern_mismatch(schema, value).is_err() {
+        return false;
+    }
     constraints_hold(schema, value)
         && properties_match(schema, value)
         && elements_match(schema, value)
@@ -1745,18 +1920,38 @@ fn branch_accepts(schema: &Value, value: &Value) -> bool {
         && !violates_property_names(schema, value)
 }
 
-/// `pattern`, `format`, and the content keywords apply to strings and
-/// this crate cannot evaluate them. A nested copy under `not` counts too.
+/// A typed string `pattern` is evaluated. A typeless `pattern` is not.
+/// `format` and the content keywords are not. A nested copy under `not`
+/// counts too.
 fn unchecked_string_keyword(schema: &Value) -> bool {
     let Some(map) = schema.as_object() else {
         return false;
     };
     map.iter().any(|(key, child)| {
+        if key == "pattern" {
+            return pattern_is_unchecked(schema);
+        }
         matches!(
             key.as_str(),
-            "pattern" | "format" | "contentEncoding" | "contentMediaType" | "contentSchema"
+            "format" | "contentEncoding" | "contentMediaType" | "contentSchema"
         ) || (key == "not" && unchecked_string_keyword(child))
     })
+}
+
+/// A `pattern` string is unchecked unless this object types itself as `string`.
+fn pattern_is_unchecked(schema: &Value) -> bool {
+    let Some(pattern) = schema.get("pattern") else {
+        return false;
+    };
+    if !pattern.is_string() {
+        return false;
+    }
+    !schema_type_names(schema).contains(&"string")
+}
+
+fn has_typed_string_pattern(schema: &Value) -> bool {
+    schema.get("pattern").is_some_and(Value::is_string)
+        && schema_type_names(schema).contains(&"string")
 }
 
 /// Same keywords as [`unchecked_string_keyword`], anywhere a later
@@ -1780,9 +1975,12 @@ fn unevaluable_keyword(schema: &Value, enter_applicators: bool) -> bool {
             .iter()
             .any(|item| unevaluable_keyword(item, enter_applicators)),
         Value::Object(map) => map.iter().any(|(key, child)| {
+            if key == "pattern" {
+                return pattern_is_unchecked(schema);
+            }
             if matches!(
                 key.as_str(),
-                "pattern" | "format" | "contentEncoding" | "contentMediaType" | "contentSchema"
+                "format" | "contentEncoding" | "contentMediaType" | "contentSchema"
             ) {
                 return true;
             }
