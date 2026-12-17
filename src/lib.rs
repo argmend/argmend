@@ -5594,13 +5594,35 @@ mod tests {
             "propertyNames": {"pattern": "^.$"}
         });
         let err = normalize(&json!({"ab": "1"}), &schema).expect_err("long");
-        assert_eq!(err.to_string(), "propertyNames pattern was not evaluated");
-        let err = normalize(&json!({"a": "1"}), &schema).expect_err("short");
-        assert_eq!(err.to_string(), "propertyNames pattern was not evaluated");
+        assert_eq!(
+            err.to_string(),
+            "coerced value has a property name outside the schema"
+        );
+        let repaired = normalize(&json!({"a": "1"}), &schema).expect("short");
+        assert_eq!(repaired.value["a"], 1);
 
         let already = normalize(&json!({"ab": 1}), &schema).expect("already");
         assert_eq!(already.value["ab"], 1);
         assert!(already.rewrites.is_empty());
+
+        let invalid = json!({
+            "additionalProperties": {"type": "integer"},
+            "propertyNames": {"pattern": "(?=a)"}
+        });
+        let err = normalize(&json!({"a": "1"}), &invalid).expect_err("invalid");
+        assert_eq!(err.to_string(), "propertyNames pattern was not evaluated");
+
+        let limited = json!({
+            "additionalProperties": {"type": "integer"},
+            "propertyNames": {"pattern": "^.{1,2}$", "maxLength": 1}
+        });
+        let err = normalize(&json!({"ab": "1"}), &limited).expect_err("length after match");
+        assert_eq!(
+            err.to_string(),
+            "coerced value has a property name outside the schema"
+        );
+        let repaired = normalize(&json!({"a": "1"}), &limited).expect("short enough");
+        assert_eq!(repaired.value["a"], 1);
 
         let format_schema = json!({
             "additionalProperties": {"type": "integer"},
