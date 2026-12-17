@@ -3716,6 +3716,55 @@ mod tests {
     }
 
     #[test]
+    fn unquoted_label_escape_stays_a_newline() {
+        fn one_label(raw: &str, key: &str, expected: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } => {
+                    let text = value[key].as_str().expect(key);
+                    assert_eq!(text, expected, "{raw}");
+                    assert!(!text.contains('\\'), "{raw} {text:?}");
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        one_label(r"{q: Q:\nWhat}", "q", "Q:\nWhat");
+        one_label(r"{q: Q:\n\nWhat}", "q", "Q:\n\nWhat");
+        one_label(r"{note: a:\b}", "note", "a:\u{0008}");
+        one_label(r"{note: a:\f}", "note", "a:\u{000c}");
+        one_label(r"{note: a:\r}", "note", "a:\r");
+        one_label(r"{note: a:\t}", "note", "a:\t");
+
+        match repair_json(r"{path: C:\nWhat.txt}") {
+            RepairOutcome::Repaired { value, .. } => {
+                let path = value["path"].as_str().expect("path");
+                assert_eq!(
+                    path.chars().collect::<Vec<_>>(),
+                    ['C', ':', '\\', 'n', 'W', 'h', 'a', 't', '.', 't', 'x', 't']
+                );
+            }
+            other => panic!("dotted short escape stays a path -> {other:?}"),
+        }
+        match repair_json(r"{path: C:\n\file}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "C:\\n\\file");
+            }
+            other => panic!("continued name stays a path -> {other:?}"),
+        }
+        match repair_json(r#"{"prompt":"Q:\nWhat"}"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value["prompt"], "Q:\nWhat"),
+            other => panic!("quoted label -> {other:?}"),
+        }
+        assert!(
+            matches!(
+                repair_json(r"{note: Plan B:\n- step}"),
+                RepairOutcome::Unfixable(_)
+            ),
+            "a label after a space stays two words"
+        );
+    }
+
+    #[test]
     fn unquoted_windows_path_keeps_braces_and_the_next_path() {
         fn one_path(raw: &str, key: &str, expected: &str) {
             match repair_json(raw) {
