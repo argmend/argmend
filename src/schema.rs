@@ -3036,6 +3036,8 @@ fn pattern_mismatch(schema: &Value, value: &Value) -> Result<(), RepairError> {
     let types = schema_type_names(schema);
     // A pattern with no string type stays unchecked. Coercion beside it
     // is still ambiguous. This only rejects a string the schema already typed.
+    // An invalid or unsupported pattern is an error, `pattern was not
+    // evaluated`, and is not Ok.
     if !types.contains(&"string") {
         return Ok(());
     }
@@ -3043,7 +3045,8 @@ fn pattern_mismatch(schema: &Value, value: &Value) -> Result<(), RepairError> {
         Ok(expression) if !expression.is_match(text) => Err(RepairError::Ambiguous(
             "value does not match pattern".into(),
         )),
-        _ => Ok(()),
+        Ok(_) => Ok(()),
+        Err(_) => Err(RepairError::Ambiguous("pattern was not evaluated".into())),
     }
 }
 

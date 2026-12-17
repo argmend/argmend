@@ -4249,6 +4249,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_pattern_is_not_ok() {
+        let lookahead = json!({"type": "string", "pattern": "(?=a)"});
+        let err = normalize(&json!("b"), &lookahead).expect_err("lookahead");
+        assert!(
+            err.to_string().contains("pattern was not evaluated"),
+            "{err}"
+        );
+        let unclosed = json!({"type": "string", "pattern": "("});
+        let err = normalize(&json!("b"), &unclosed).expect_err("unclosed");
+        assert!(
+            err.to_string().contains("pattern was not evaluated"),
+            "{err}"
+        );
+        let typeless = json!({"pattern": "(?=a)"});
+        let ok = normalize(&json!("b"), &typeless).expect("typeless pattern");
+        assert_eq!(ok.value, json!("b"));
+        let empty = json!({"type": "string", "pattern": ""});
+        let ok = normalize(&json!("b"), &empty).expect("empty pattern");
+        assert_eq!(ok.value, json!("b"));
+    }
+
+    #[test]
     fn pattern_mismatch_is_not_ok() {
         let schema = json!({"type": "string", "pattern": "^src/"});
         let result = normalize(&json!("C:\\notes.txt"), &schema);
