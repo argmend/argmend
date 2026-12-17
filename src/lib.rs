@@ -4283,6 +4283,226 @@ mod tests {
     }
 
     #[test]
+    fn applicator_pattern_mismatch_is_not_ok() {
+        let patterns = json!({
+            "oneOf": [
+                {"type": "string", "pattern": "^a"},
+                {"type": "string", "pattern": "^b"}
+            ]
+        });
+        let err = normalize(&json!("zzz"), &patterns).expect_err("two patterns");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let kept = normalize(&json!("a"), &patterns).expect("one pattern accepts");
+        assert_eq!(kept.value, "a");
+
+        let all_after_type = json!({
+            "allOf": [
+                {"type": "number"},
+                {"type": "string", "pattern": "^a"}
+            ]
+        });
+        let err = normalize(&json!("zzz"), &all_after_type).expect_err("allOf after type");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let all_pattern = json!({
+            "allOf": [{"type": "string", "pattern": "^a"}]
+        });
+        let err = normalize(&json!("zzz"), &all_pattern).expect_err("allOf pattern");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let all_length = json!({
+            "allOf": [
+                {"type": "string", "pattern": "^a"},
+                {"minLength": 5}
+            ]
+        });
+        let err = normalize(&json!("ab"), &all_length).expect_err("pattern and length");
+        assert!(
+            err.to_string()
+                .contains("coerced value is outside the schema length"),
+            "{err}"
+        );
+        let lone_length = json!({"allOf": [{"minLength": 5}]});
+        let kept = normalize(&json!("ab"), &lone_length).expect("length only");
+        assert_eq!(kept.value, "ab");
+        assert!(kept.rewrites.is_empty());
+
+        let then_only = json!({
+            "if": {"type": "string", "pattern": "^a"},
+            "then": {"minLength": 1}
+        });
+        let err = normalize(&json!("zzz"), &then_only).expect_err("if then");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+
+        let excluded = json!({
+            "type": "string",
+            "not": {"type": "string", "pattern": "^a"}
+        });
+        let err = normalize(&json!("abc"), &excluded).expect_err("not hit");
+        assert!(
+            err.to_string().contains("coerced value is excluded by not"),
+            "{err}"
+        );
+        let kept = normalize(&json!("zzz"), &excluded).expect("not miss");
+        assert_eq!(kept.value, "zzz");
+        assert!(kept.rewrites.is_empty());
+        let invalid_not = json!({
+            "type": "string",
+            "not": {"type": "string", "pattern": "(?=a)"}
+        });
+        let err = normalize(&json!("b"), &invalid_not).expect_err("invalid not");
+        assert!(
+            err.to_string().contains("pattern was not evaluated"),
+            "{err}"
+        );
+        let invalid_not_after_integer = json!({
+            "type": "integer",
+            "not": {"type": "string", "pattern": "(?=a)"}
+        });
+        let err = normalize(&json!("1"), &invalid_not_after_integer)
+            .expect_err("invalid not after coerce");
+        assert!(
+            err.to_string().contains("pattern was not evaluated"),
+            "{err}"
+        );
+
+        let integer_or_pattern = json!({
+            "oneOf": [
+                {"type": "integer"},
+                {"type": "string", "pattern": "^a"}
+            ]
+        });
+        // "12" is Ok number 12, not Err. The integer branch is the only
+        // acceptor.
+        // https://github.com/argmend/argmend/issues/267#issuecomment-7822404928
+        let kept = normalize(&json!("12"), &integer_or_pattern).expect("integer branch");
+        assert_eq!(kept.value, 12);
+        let err = normalize(&json!("zzz"), &integer_or_pattern).expect_err("integer oneOf miss");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let any = json!({
+            "anyOf": [
+                {"type": "integer"},
+                {"type": "string", "pattern": "^a"}
+            ]
+        });
+        let err = normalize(&json!("zzz"), &any).expect_err("anyOf miss");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+
+        let contained = json!({
+            "contains": {"type": "string", "pattern": "^a"},
+            "minContains": 1
+        });
+        let err = normalize(&json!(["zz"]), &contained).expect_err("contains miss");
+        assert!(
+            err.to_string().contains("coerced value misses contains"),
+            "{err}"
+        );
+        let kept = normalize(&json!(["a"]), &contained).expect("contains hit");
+        assert_eq!(kept.value, json!(["a"]));
+        assert!(kept.rewrites.is_empty());
+        let invalid_contains = json!({
+            "contains": {"type": "string", "pattern": "(?=a)"},
+            "minContains": 1
+        });
+        let err = normalize(&json!(["zz"]), &invalid_contains).expect_err("invalid contains");
+        assert!(
+            err.to_string().contains("pattern was not evaluated"),
+            "{err}"
+        );
+
+        let else_length = json!({
+            "if": {"type": "string", "pattern": "^a"},
+            "else": {"minLength": 1}
+        });
+        let kept = normalize(&json!("zzz"), &else_length).expect("else length");
+        assert_eq!(kept.value, "zzz");
+        assert!(kept.rewrites.is_empty());
+        let else_integer = json!({
+            "if": {"type": "string", "pattern": "^a"},
+            "else": {"type": "integer"}
+        });
+        let kept = normalize(&json!("9"), &else_integer).expect("else integer");
+        assert_eq!(kept.value, 9);
+        let else_bound = json!({
+            "type": "integer",
+            "if": {"type": "string", "pattern": "^a"},
+            "else": {"maximum": 100}
+        });
+        let kept = normalize(&json!("9"), &else_bound).expect("else bound");
+        assert_eq!(kept.value, 9);
+        let bare_if = json!({
+            "type": "integer",
+            "if": {"type": "string", "pattern": "^a"}
+        });
+        let kept = normalize(&json!("9"), &bare_if).expect("no then");
+        assert_eq!(kept.value, 9);
+        let err = normalize(&json!("zzz"), &bare_if).expect_err("no then miss");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let then_integer = json!({
+            "type": "integer",
+            "if": {"type": "string", "pattern": "^a"},
+            "then": {"minLength": 1}
+        });
+        let kept = normalize(&json!("9"), &then_integer).expect("then after coerce");
+        assert_eq!(kept.value, 9);
+        let err = normalize(&json!("zzz"), &then_integer).expect_err("then still a string");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let invalid_if = json!({
+            "if": {"type": "string", "pattern": "(?=a)"},
+            "else": {"type": "integer"}
+        });
+        let err = normalize(&json!("b"), &invalid_if).expect_err("invalid if");
+        assert!(
+            err.to_string().contains("pattern was not evaluated"),
+            "{err}"
+        );
+
+        let direct = json!({"type": "string", "pattern": "^src/"});
+        let err = normalize(&json!("C:\\notes.txt"), &direct).expect_err("direct miss");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let kept = normalize(&json!("src/a.txt"), &direct).expect("direct hit");
+        assert_eq!(kept.value, "src/a.txt");
+        let formatted = json!({"type": "string", "format": "date"});
+        let kept = normalize(&json!("b"), &formatted).expect("format");
+        assert_eq!(kept.value, "b");
+        assert!(kept.rewrites.is_empty());
+
+        let prefix = json!({
+            "prefixItems": [{"type": "string", "pattern": "^a"}]
+        });
+        let err = normalize(&json!(["zzz"]), &prefix).expect_err("prefixItems");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn local_ref_applies_the_target_schema() {
         let schema = json!({
             "type": "object",
@@ -6533,8 +6753,7 @@ mod tests {
             ]
         });
         let kept = normalize(&json!("1"), &rival).expect("rival");
-        assert_eq!(kept.value, "1");
-        assert!(kept.rewrites.is_empty());
+        assert_eq!(kept.value, 1);
 
         let err = normalize(&json!("1"), &json!({"type": "integer", "format": "date"}))
             .expect_err("format");
