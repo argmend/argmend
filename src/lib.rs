@@ -3765,6 +3765,131 @@ mod tests {
     }
 
     #[test]
+    fn unquoted_extended_path_stays_one_string() {
+        fn one_path(raw: &str, expected: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert_eq!(value["path"], expected, "{raw} {value}");
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail.contains("bare paths")),
+                        "{raw} {repairs:?}"
+                    );
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        one_path(r"{path: \\?\C:\notes.txt}", "\\\\?\\C:\\notes.txt");
+        one_path(r"{path: \\.\pipe\name}", "\\\\.\\pipe\\name");
+        one_path(r"{path: \\server\share\a.txt}", "\\\\server\\share\\a.txt");
+
+        fn quoted(raw: &str, expected: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert_eq!(value["path"], expected, "{raw} {value}");
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail.contains("windows path")),
+                        "{raw} {repairs:?}"
+                    );
+                }
+                other => panic!("quoted device path {raw:?} -> {other:?}"),
+            }
+        }
+
+        quoted(r#"{"path": "\\?\C:\notes.txt"}"#, "\\\\?\\C:\\notes.txt");
+        quoted(r#"{"path": "\\.\pipe\name"}"#, "\\\\.\\pipe\\name");
+        quoted(
+            r#"{"path": "\\server\share\a.txt"}"#,
+            "\\\\server\\share\\a.txt",
+        );
+        match repair_json(r#"{"path": "\\\\?\\C:\\notes.txt"}"#) {
+            RepairOutcome::Valid(value) => {
+                assert_eq!(value["path"], "\\\\?\\C:\\notes.txt");
+            }
+            other => panic!("already escaped device path -> {other:?}"),
+        }
+        match repair_json(r#"{"path": "\\\\.\\pipe\\name"}"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value["path"], "\\\\.\\pipe\\name"),
+            other => panic!("already escaped dot device -> {other:?}"),
+        }
+        match repair_json(r#"{"path": "\\\\server\\share\\a.txt"}"#) {
+            RepairOutcome::Valid(value) => {
+                assert_eq!(value["path"], "\\\\server\\share\\a.txt");
+            }
+            other => panic!("already escaped server share -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unquoted_forward_slash_unc_stays_one_string() {
+        fn one_path(raw: &str, expected: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert_eq!(value["path"], expected, "{raw} {value}");
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail.contains("bare paths")),
+                        "{raw} {repairs:?}"
+                    );
+                    assert!(
+                        repairs
+                            .iter()
+                            .all(|item| !item.detail.contains("stripped comments")),
+                        "{raw} {repairs:?}"
+                    );
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        one_path("{path: //server/share/a.txt}", "//server/share/a.txt");
+        match repair_json("[//server/share/a.txt]") {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value[0], "//server/share/a.txt");
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail.contains("bare paths")),
+                    "{repairs:?}"
+                );
+                assert!(
+                    repairs
+                        .iter()
+                        .all(|item| !item.detail.contains("stripped comments")),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("array //server -> {other:?}"),
+        }
+        one_path("{path: //?/C:/notes.txt}", "//?/C:/notes.txt");
+        one_path(r"{path: \\server\share}", "\\\\server\\share");
+
+        match repair_json("{a: // note}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert!(!value.to_string().contains("note"), "{value}");
+            }
+            RepairOutcome::Unfixable(_) => {}
+            other => panic!("spaced // stays a comment -> {other:?}"),
+        }
+        match repair_json("{a: 1 // note\n}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["a"], 1);
+                assert!(!value.to_string().contains("note"), "{value}");
+            }
+            other => panic!("comment beside a value -> {other:?}"),
+        }
+        assert!(
+            matches!(repair_json("{a://note}"), RepairOutcome::Unfixable(_)),
+            "a // with no later slash stays unfixable"
+        );
+    }
+
+    #[test]
     fn unquoted_windows_path_keeps_braces_and_the_next_path() {
         fn one_path(raw: &str, key: &str, expected: &str) {
             match repair_json(raw) {
