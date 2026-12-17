@@ -1777,13 +1777,21 @@ pub(crate) fn quote_unquoted_paths(s: &str) -> String {
         }
         // The quote emitted here is the previous token. The source still
         // ends on the last letter of the path, which is not a separator.
-        if prev_sig.is_some_and(opens_unquoted_path)
-            && let Some(end) = unquoted_path_end(&chars, index)
-        {
-            push_json_string(&mut out, &chars[index..end]);
-            prev_sig = Some('"');
-            index = end;
-            continue;
+        // A drive `drive_path_end` refused is still one value: `Q:\nWhat`
+        // keeps the JSON escape instead of a doubled backslash.
+        if prev_sig.is_some_and(opens_unquoted_path) {
+            if let Some(end) = unquoted_path_end(&chars, index) {
+                push_json_string(&mut out, &chars[index..end]);
+                prev_sig = Some('"');
+                index = end;
+                continue;
+            }
+            if let Some(end) = label_escape_end(&chars, index) {
+                push_label_escape_string(&mut out, &chars[index..end]);
+                prev_sig = Some('"');
+                index = end;
+                continue;
+            }
         }
         let ch = chars[index];
         out.push(ch);
@@ -1815,7 +1823,68 @@ fn drive_path_end(chars: &[char], index: usize) -> Option<usize> {
     if sep != '/' && sep != '\\' {
         return None;
     }
+    // A `/` is not a JSON escape. `\n`, `\b`, `\f`, `\r`, and `\t` do not
+    // start a path unless the name continues or the remainder still has
+    // `.`, `\`, or `/`. `C:\nWhat.txt` stays a path. `Q:\nWhat` does not.
+    if sep == '\\'
+        && is_short_escape(chars, index + 2)
+        && !unquoted_short_escape_is_path(chars, index + 2)
+    {
+        return None;
+    }
     Some(consume_unquoted_path(chars, index))
+}
+
+/// `short_escape_continues_path` wins when it is true. A later `.`, `\`,
+/// or `/` in the same token is a path too, so `C:\nWhat.txt` stays one.
+fn unquoted_short_escape_is_path(chars: &[char], slash: usize) -> bool {
+    if short_escape_continues_path(chars, slash) {
+        return true;
+    }
+    let rest = remainder_after_escape_chain(chars, slash);
+    rest.iter().any(|ch| matches!(ch, '.' | '\\' | '/'))
+}
+
+/// Characters after a run of `\b`, `\f`, `\n`, `\r`, and `\t`, through
+/// the end of that unquoted path token. A space stays inside the token,
+/// as in `C:\b #2.txt`. The next key does not: the path scan stops there.
+fn remainder_after_escape_chain(chars: &[char], slash: usize) -> &[char] {
+    let mut at = slash;
+    let start = loop {
+        let after = at + 2;
+        if chars.get(after) == Some(&'\\') && is_short_escape(chars, after) {
+            at = after;
+            continue;
+        }
+        break after;
+    };
+    let drive = slash.saturating_sub(2);
+    let end = consume_unquoted_path(chars, drive).min(chars.len());
+    if start >= end {
+        return &[];
+    }
+    &chars[start..end]
+}
+
+/// The drive token `drive_path_end` refused. `Q:\nWhat` and `a:\b`.
+/// The end is the same span a path would have used, so `}` still closes
+/// the object when the token has no `{`.
+fn label_escape_end(chars: &[char], index: usize) -> Option<usize> {
+    if preceded_by_ident(chars, index) {
+        return None;
+    }
+    let letter = chars.get(index).copied()?;
+    if !letter.is_ascii_alphabetic() || chars.get(index + 1) != Some(&':') {
+        return None;
+    }
+    if chars.get(index + 2) != Some(&'\\') || !is_short_escape(chars, index + 2) {
+        return None;
+    }
+    if unquoted_short_escape_is_path(chars, index + 2) {
+        return None;
+    }
+    let end = consume_unquoted_path(chars, index);
+    (end > index).then_some(end)
 }
 
 fn unc_path_end(chars: &[char], index: usize) -> Option<usize> {
@@ -2401,6 +2470,28 @@ fn push_json_string(out: &mut String, chars: &[char]) {
             '\t' => out.push_str("\\t"),
             other => out.push(*other),
         }
+    }
+    out.push('"');
+}
+
+/// Quote a label whose backslash is a JSON escape. `\n` stays `\n`.
+/// Any other backslash is still doubled.
+fn push_label_escape_string(out: &mut String, chars: &[char]) {
+    out.push('"');
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\' && is_short_escape(chars, index) {
+            out.push('\\');
+            out.push(chars[index + 1]);
+            index += 2;
+            continue;
+        }
+        match chars[index] {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+        index += 1;
     }
     out.push('"');
 }
