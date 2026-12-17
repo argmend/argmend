@@ -2385,8 +2385,10 @@ mod tests {
             "additionalProperties": {"type": "integer"},
             "patternProperties": {"^x-": {"type": "string"}}
         });
-        let err = normalize(&json!({"x-note": "1"}), &patterned).unwrap_err();
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let kept = normalize(&json!({"x-note": "1"}), &patterned).expect("pattern schema");
+        assert_eq!(kept.value["x-note"], "1");
+        let coerced = normalize(&json!({"other": "2"}), &patterned).expect("additional");
+        assert_eq!(coerced.value["other"], 2);
     }
 
     #[test]
@@ -2398,8 +2400,58 @@ mod tests {
             "required": ["file"],
             "patternProperties": {"^x-": {"type": "string"}}
         });
-        let err = normalize(&json!({"file": "a.rs", "x-note": "hi"}), &schema).unwrap_err();
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let repaired = normalize(&json!({"file": "a.rs", "x-note": "hi"}), &schema).expect("keep");
+        assert_eq!(repaired.value, json!({"file": "a.rs", "x-note": "hi"}));
+    }
+
+    #[test]
+    fn pattern_properties_match_the_key() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "patternProperties": {"^x": {"type": "integer"}},
+            "additionalProperties": false
+        });
+        let repaired = normalize(&json!({"a": "1", "extra": "2"}), &schema).expect("drop extra");
+        assert_eq!(repaired.value, json!({"a": 1}));
+        let repaired = normalize(&json!({"a": "1", "x": "2"}), &schema).expect("match");
+        assert_eq!(repaired.value, json!({"a": 1, "x": 2}));
+
+        let owned = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "additionalProperties": false,
+            "patternProperties": {"^file$": {"type": "integer"}}
+        });
+        let err = normalize(&json!({"file": "a.rs"}), &owned).expect_err("alias pattern");
+        assert_eq!(
+            err.to_string(),
+            "unknown key 'file' may be allowed by patternProperties"
+        );
+
+        let bad = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "additionalProperties": false,
+            "patternProperties": {"(?=a)": {"type": "integer"}}
+        });
+        let err = normalize(&json!({"a": "1", "extra": 2}), &bad).expect_err("bad pattern");
+        assert_eq!(
+            err.to_string(),
+            "patternProperties pattern was not evaluated"
+        );
+        // `a` is a known property, so the bad pattern is not compiled.
+        let kept = normalize(&json!({"a": "1"}), &bad).expect("known key");
+        assert_eq!(kept.value, json!({"a": "1"}));
+
+        let missed = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "additionalProperties": false,
+            "patternProperties": {"^x": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!({"file": "a.rs"}), &missed).expect("rename");
+        assert_eq!(repaired.value, json!({"path": "a.rs"}));
     }
 
     #[test]
@@ -5600,8 +5652,8 @@ mod tests {
             "patternProperties": {"^x-": {"type": "string"}},
             "unevaluatedProperties": false
         });
-        let err = normalize(&json!({"a": "1", "x-note": "hi"}), &patterned).expect_err("pattern");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let repaired = normalize(&json!({"a": "1", "x-note": "hi"}), &patterned).expect("pattern");
+        assert_eq!(repaired.value, json!({"a": 1, "x-note": "hi"}));
 
         let already = normalize(&json!({"a": 1, "b": 2}), &schema).expect("already");
         assert_eq!(already.value, json!({"a": 1}));

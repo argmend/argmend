@@ -2466,14 +2466,25 @@ fn normalize_object(
         };
         match renamed {
             Some(target) => {
-                if (has_pattern_properties(schema) || coverage.open_pattern)
-                    && (denies_unknown(schema) || additional_properties_schema(schema).is_some())
-                {
-                    let reason = if has_pattern_properties(schema) {
-                        format!("unknown key '{key}' may be allowed by patternProperties")
-                    } else {
-                        format!("unknown key '{key}' may be evaluated by patternProperties")
-                    };
+                // A direct pattern owns an alias key only when this object
+                // would already refuse an unknown key. A branch pattern is
+                // not matched here. A key that misses every direct pattern
+                // is still a rename, unless that branch flag is set.
+                let hit = pattern_property_for_key(schema, key)?;
+                let refuses =
+                    denies_unknown(schema) || additional_properties_schema(schema).is_some();
+                let blocked = match hit {
+                    PatternHit::One(_) if refuses => Some(format!(
+                        "unknown key '{key}' may be allowed by patternProperties"
+                    )),
+                    PatternHit::None | PatternHit::Absent if coverage.open_pattern && refuses => {
+                        Some(format!(
+                            "unknown key '{key}' may be evaluated by patternProperties"
+                        ))
+                    }
+                    PatternHit::One(_) | PatternHit::None | PatternHit::Absent => None,
+                };
+                if let Some(reason) = blocked {
                     return Err(RepairError::Ambiguous(reason));
                 }
                 if PATH_KEYS.contains(&key.as_str())
@@ -2524,17 +2535,22 @@ fn normalize_object(
             None if keep_evaluated && coverage.evaluated.contains(key) => {
                 out.insert(key.clone(), val.clone());
             }
-            None => unknown.push((key.clone(), val.clone())),
+            None => match pattern_property_for_key(schema, key)? {
+                PatternHit::One(prop_schema) => {
+                    let (next, mut more) = normalize_child(val, prop_schema, options)
+                        .map_err(|err| prefix_property_error(key, err))?;
+                    place_pointer(&mut more, &pointer_token(key));
+                    rewrites.extend(more);
+                    out.insert(key.clone(), next);
+                }
+                PatternHit::None | PatternHit::Absent => {
+                    unknown.push((key.clone(), val.clone()));
+                }
+            },
         }
     }
 
     if denies_unknown(schema) {
-        if !unknown.is_empty() && has_pattern_properties(schema) {
-            let key = &unknown[0].0;
-            return Err(RepairError::Ambiguous(format!(
-                "unknown key '{key}' may be allowed by patternProperties"
-            )));
-        }
         refuse_covered_unknown(schema, &unknown, &coverage)?;
         if unknown.len() > 1 {
             let reason = unknown_denial(schema).unwrap_or("unknown keys are forbidden");
@@ -2562,12 +2578,6 @@ fn normalize_object(
             }
         }
     } else if let Some(extra) = additional_properties_schema(schema) {
-        if !unknown.is_empty() && has_pattern_properties(schema) {
-            let key = &unknown[0].0;
-            return Err(RepairError::Ambiguous(format!(
-                "unknown key '{key}' may be allowed by patternProperties"
-            )));
-        }
         for (key, val) in unknown {
             let (next, more) = normalize_child(&val, extra, options)
                 .map_err(|err| prefix_property_error(&key, err))?;
@@ -2609,8 +2619,10 @@ fn normalized_alias_side(
 /// property that is also a path key (`path`, `file`, `file_path`, `filepath`,
 /// `path_name`). [`normalize_object`] refuses that rename when an applicator
 /// `properties` map lists the incoming key. Parent `properties` are not that
-/// conflict. A nonempty `patternProperties` map blocks the rename when this
-/// object would already refuse an unknown key for that reason.
+/// conflict. A direct `patternProperties` match blocks the rename when this
+/// object would already refuse an unknown key. A branch that set
+/// `coverage.open_pattern` blocks it the same way. A key that matches no
+/// direct pattern does not, unless that branch flag is set.
 fn alias_target<'a>(
     key: &str,
     props: &'a Map<String, Value>,
@@ -2676,6 +2688,56 @@ fn has_pattern_properties(schema: &Value) -> bool {
         .get("patternProperties")
         .and_then(Value::as_object)
         .is_some_and(|patterns| !patterns.is_empty())
+}
+
+/// One direct `patternProperties` entry for `key`, or why the map cannot say.
+///
+/// [`PatternHit::Absent`] means the map is missing or empty. Patterns are
+/// compiled for this key only, not before the key loop. A `Regex::new`
+/// failure is an error even when that pattern would not have matched. Two
+/// matches are an error. Callers that only need to know the map exists use
+/// [`has_pattern_properties`] and do not compile it.
+enum PatternHit<'a> {
+    Absent,
+    None,
+    One(&'a Value),
+}
+
+fn pattern_property_for_key<'a>(
+    schema: &'a Value,
+    key: &str,
+) -> Result<PatternHit<'a>, RepairError> {
+    let Some(patterns) = schema_view(schema)
+        .get("patternProperties")
+        .and_then(Value::as_object)
+        .filter(|patterns| !patterns.is_empty())
+    else {
+        return Ok(PatternHit::Absent);
+    };
+    let mut matched: Option<&Value> = None;
+    let mut match_count = 0usize;
+    for (pattern, child) in patterns {
+        // A later valid pattern does not excuse an entry `Regex::new` rejects.
+        let expression = regex::Regex::new(pattern).map_err(|_| {
+            RepairError::Ambiguous("patternProperties pattern was not evaluated".into())
+        })?;
+        if !expression.is_match(key) {
+            continue;
+        }
+        match_count += 1;
+        if match_count == 1 {
+            matched = Some(child);
+        }
+    }
+    if match_count > 1 {
+        return Err(RepairError::Ambiguous(format!(
+            "unknown key '{key}' matches more than one patternProperties pattern"
+        )));
+    }
+    match matched {
+        Some(child) => Ok(PatternHit::One(child)),
+        None => Ok(PatternHit::None),
+    }
 }
 
 fn additional_properties_schema(schema: &Value) -> Option<&Value> {

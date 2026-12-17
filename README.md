@@ -128,7 +128,7 @@ These names rename to the one matching path property in the schema: `path`, `fil
 That rename is refused, and the result is ambiguous, when:
 
 - a schema branch lists that key under `properties`
-- `patternProperties` may own the key
+- a key that matches one `patternProperties` pattern uses that schema. A key that matches none is an ordinary unknown key. The result stays ambiguous when the pattern does not compile, or when the key is also a path alias. An alias key that matches a direct pattern stays ambiguous even when both schemas are `type: string`
 - the key matches more than one property
 
 `x-aliases` adds names for one property. A `content` property with `"x-aliases": ["text"]` turns `{"text": "hi"}` into `{"content": "hi"}`. The note is `renamed text to content`. The same three refusals apply. The alias and the real key with different values are also ambiguous.
