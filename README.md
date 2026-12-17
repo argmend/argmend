@@ -165,12 +165,9 @@ fn main() {
 
 `Ok` from `repair_args` means Argmend produced JSON. It does not mean the schema accepts that JSON. Validate the value before you run the tool.
 
-These keywords are left for the host:
+A pure local `#/$defs` or `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`, are not. A typed string `pattern` on that schema object is an error when the text does not match. `format` and the content keywords are not evaluated.
 
-- `$ref` and `$dynamicRef` are not resolved
-- `pattern`, `format`, and the content keywords are not evaluated
-
-A value that already fails those stays in place when nothing else was rewritten.
+A `format` or content-keyword failure stays in place when nothing else was rewritten. A `pattern` mismatch does not.
 
 ## Contributing
 

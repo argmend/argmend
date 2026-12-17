@@ -18,6 +18,6 @@ Evidence: `normalize_stops_past_the_depth_limit`.
 
 Claim: `Ok` from `repair_args` is JSON, not schema acceptance.
 
-Evidence: the README and `repair_args` documentation say the host still validates. `$ref`, `pattern`, and `format` are not evaluated. Tests cover those refusals.
+Evidence: the README and `repair_args` documentation say the host still validates. A pure local `#/$defs` or `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`, are not. A typed string `pattern` on that schema object is an error when the text does not match. `format` and the content keywords are not evaluated. Tests cover the mismatch error (`pattern_mismatch_is_not_ok`) and the local ref (`local_ref_applies_the_target_schema`).
 
 Limit: there is one maintainer. A review is not a second independent organization.
