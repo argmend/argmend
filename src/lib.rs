@@ -201,6 +201,8 @@ pub enum RepairError {
 /// A repeated XML parameter name is [`RepairOutcome::Ambiguous`].
 /// An unescaped quote inside a string is Ambiguous too.
 /// A Windows path keeps its backslashes, including one inside a sentence.
+/// A `\n`, `\t`, `\r`, `\b`, or `\f` before that path, or after it when
+/// the following word has no `.`, `\`, or `/`, stays that escape.
 /// A relative path keeps them too, including `src\notes.txt`, `.\notes.txt`,
 /// `..\temp\a.txt`, and `\notes.txt`.
 /// Non-ASCII whitespace inside an unquoted path stays in the path.
@@ -3888,6 +3890,54 @@ mod tests {
                 RepairOutcome::Unfixable(_)
             ),
             "a label after a space stays two words"
+        );
+    }
+
+    #[test]
+    fn a_short_escape_next_to_an_embedded_path_stays_that_escape() {
+        fn content(raw: &str, expected: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                    assert_eq!(value["content"], expected, "{raw} {value}");
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        content(r#"{"content":"hello\nworld"}"#, "hello\nworld");
+        content(
+            r#"{"content":"hello\nC:\temp\a.txt"}"#,
+            "hello\nC:\\temp\\a.txt",
+        );
+        content(
+            r#"{"content":"hello\nC:\temp\a.txt\nworld"}"#,
+            "hello\nC:\\temp\\a.txt\nworld",
+        );
+        content(
+            r#"{"content":"C:\temp\a.txt\nworld"}"#,
+            "C:\\temp\\a.txt\nworld",
+        );
+        content(
+            r#"{"content":"src\notes.txt\nmore"}"#,
+            "src\\notes.txt\nmore",
+        );
+        content(
+            r#"{"content":"C:\temp\a.txt\tmore"}"#,
+            "C:\\temp\\a.txt\tmore",
+        );
+        content(r#"{"content":"C:\temp\new"}"#, "C:\\temp\\new");
+        content(
+            r#"{"content":"C:\temp\a.txt\notes.txt"}"#,
+            "C:\\temp\\a.txt\\notes.txt",
+        );
+        content(
+            r#"{"content":"see C:\temp\a.txt today"}"#,
+            "see C:\\temp\\a.txt today",
+        );
+        content(r#"{"content":"tab\there"}"#, "tab\there");
+        content(
+            r#"{"content":"C:\temp\a.txt\fmore"}"#,
+            "C:\\temp\\a.txt\x0cmore",
         );
     }
 

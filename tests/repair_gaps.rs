@@ -1282,6 +1282,46 @@ fn neighbor_colon_in_a_value() {
     }
 }
 
+fn escape_beside_path_reason(letter: char) -> Option<String> {
+    let control = match letter {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        'b' => '\u{0008}',
+        'f' => '\u{000c}',
+        _ => return Some(format!("unknown escape {letter}")),
+    };
+    let raw = format!("{{\"content\":\"C:\\temp\\a.txt\\{letter}more\"}}");
+    match repair_json(&raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            let Some(text) = value.get("content").and_then(Value::as_str) else {
+                return Some(format!("{raw} has no content string"));
+            };
+            let expected = format!("C:\\temp\\a.txt{control}more");
+            if text != expected {
+                return Some(format!("{raw} -> {text:?}, want {expected:?}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_escape_beside_a_path() {
+    assert_eq!(escape_beside_path_reason('f'), None);
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn escape_beside_a_path_stays_an_escape(letter in "[ntrbf]") {
+        let ch = letter.chars().next().expect("one letter");
+        prop_assert_eq!(escape_beside_path_reason(ch), None);
+    }
+}
+
 proptest! {
     #![proptest_config(cases(32))]
 

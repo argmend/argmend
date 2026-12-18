@@ -1516,7 +1516,8 @@ fn rewrite_string_body(body: &[char]) -> StringBodyRewrite {
             index += 2;
             continue;
         }
-        let in_path = whole_path || mask.get(index).copied().unwrap_or(false);
+        let marked = whole_path || mask.get(index).copied().unwrap_or(false);
+        let in_path = marked && !short_escape_stays_escape(body, index);
         // `C:\u0065` is a directory name. `\u0041` outside a path stays
         // the character A.
         if is_unicode_escape(body, index) && !in_path {
@@ -1708,6 +1709,73 @@ fn is_unicode_escape(body: &[char], index: usize) -> bool {
 
 fn is_short_escape(body: &[char], index: usize) -> bool {
     matches!(body.get(index + 1), Some('b' | 'f' | 'n' | 'r' | 't'))
+}
+
+/// A short escape stays an escape even when the rest of the body is a path.
+/// `\n` before `C:\` or `http://` is a newline. `\n` after `.txt` is a
+/// newline when the next word has no `.`, `\`, or `/`.
+fn short_escape_stays_escape(body: &[char], index: usize) -> bool {
+    if !is_short_escape(body, index) {
+        return false;
+    }
+    let after = index + 2;
+    if drive_shaped_at(body, after) || scheme_shaped_at(body, after) {
+        return true;
+    }
+    if !has_extension_after_slash(&body[..index]) {
+        return false;
+    }
+    let word = word_after_escape(body, after);
+    word.is_empty() || !word.iter().any(|ch| matches!(ch, '.' | '\\' | '/'))
+}
+
+fn drive_shaped_at(body: &[char], index: usize) -> bool {
+    let Some(letter) = body.get(index).copied() else {
+        return false;
+    };
+    if !letter.is_ascii_alphabetic() || body.get(index + 1) != Some(&':') {
+        return false;
+    }
+    let sep = index + 2;
+    if body.get(sep) == Some(&'/') {
+        return true;
+    }
+    if body.get(sep) != Some(&'\\') || body.get(sep + 1) == Some(&'\\') {
+        return false;
+    }
+    // `A:\nIt is.` is a label. A period in the sentence is not a path.
+    // `C:\temp` continues, and so does `C:\n\file`.
+    if is_short_escape(body, sep)
+        && !short_escape_continues_path(body, sep)
+        && !remainder_after_escape_chain(body, sep)
+            .iter()
+            .any(|ch| matches!(ch, '\\' | '/'))
+    {
+        return false;
+    }
+    true
+}
+
+fn scheme_shaped_at(body: &[char], index: usize) -> bool {
+    let mut end = index;
+    while end < body.len() && body[end].is_ascii_alphabetic() {
+        end += 1;
+    }
+    end - index >= 2
+        && body.get(end) == Some(&':')
+        && body.get(end + 1) == Some(&'/')
+        && body.get(end + 2) == Some(&'/')
+}
+
+fn word_after_escape(body: &[char], start: usize) -> &[char] {
+    let mut end = start;
+    while end < body.len()
+        && !body[end].is_whitespace()
+        && !matches!(body[end], ',' | '}' | ']' | '"')
+    {
+        end += 1;
+    }
+    &body[start..end]
 }
 
 fn is_quoted_path_char(ch: char) -> bool {
