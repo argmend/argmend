@@ -1165,6 +1165,25 @@ fn checker_rejects_a_short_string_that_was_coerced_away() {
     assert!(rewritten_violation(&schema, &json!("100000"), &json!(100000)).is_none());
 }
 
+#[test]
+fn a_string_property_is_not_an_object_after_all_of() {
+    let schema = json!({
+        "allOf": [{
+            "properties": {
+                "b": {
+                    "properties": {"n": {"type": "integer"}},
+                    "type": "object"
+                }
+            }
+        }],
+        "properties": {"b": {"type": "string"}},
+        "type": "object",
+        "unevaluatedProperties": false
+    });
+    let value = json!({"a": null, "b": {"a": null, "n": "1"}});
+    assert!(normalize(&value, &schema).is_err());
+}
+
 proptest! {
     #![proptest_config(cases(256))]
 

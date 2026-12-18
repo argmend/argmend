@@ -160,6 +160,12 @@ fn normalize_child(
         return Err(RepairError::Ambiguous(reason));
     }
     if next != *value || !rewrites.is_empty() {
+        if let Some(key) = changed_property_type_miss(schema, value, &next) {
+            return Err(prefix_property_error(
+                key,
+                RepairError::Ambiguous("coerced value does not match the schema type".into()),
+            ));
+        }
         if let Some(reason) = applicator_field_failure(schema, value, &next) {
             return Err(RepairError::Ambiguous(reason));
         }
@@ -1400,6 +1406,33 @@ fn exact_json_number(value: &Value) -> bool {
         return int as f64 == number && number as u64 == int;
     }
     true
+}
+
+/// A declared property type still applies after `allOf` rewrites that
+/// property. An object is not a string because a branch coerced a field
+/// inside it.
+fn changed_property_type_miss<'a>(
+    schema: &'a Value,
+    before: &Value,
+    after: &Value,
+) -> Option<&'a str> {
+    let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
+        return None;
+    };
+    let props = schema.get("properties")?.as_object()?;
+    for (key, prop_schema) in props {
+        let (Some(prev), Some(next)) = (before.get(key), after.get(key)) else {
+            continue;
+        };
+        if prev == next {
+            continue;
+        }
+        let types = schema_type_names(prop_schema);
+        if !types.is_empty() && !type_matches(&types, next) {
+            return Some(key.as_str());
+        }
+    }
+    None
 }
 
 /// An `allOf` property or item bound is checked after the outer schema
