@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::{RepairError, RepairOutcome, Rewrite};
+use crate::{RepairError, RepairOptions, RepairOutcome, Rewrite};
 
 pub(crate) fn unwrap_fence(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -375,7 +375,10 @@ fn leading_json_start(text: &str) -> Option<usize> {
     }
 }
 
-pub(crate) fn xml_parameters(raw: &str) -> Result<Option<(Value, Vec<Rewrite>)>, RepairError> {
+pub(crate) fn xml_parameters(
+    raw: &str,
+    options: RepairOptions,
+) -> Result<Option<(Value, Vec<Rewrite>)>, RepairError> {
     let trimmed = raw.trim();
     if !trimmed.starts_with("<parameter") {
         return Ok(None);
@@ -404,7 +407,7 @@ pub(crate) fn xml_parameters(raw: &str) -> Result<Option<(Value, Vec<Rewrite>)>,
                 "xml parameter '{name}' is repeated"
             )));
         }
-        let (value, more) = parameter_value(content)?;
+        let (value, more) = parameter_value(content, options)?;
         rewrites.extend(more);
         object.insert(name, value);
         rest = &after_name[content_end + "</parameter>".len()..];
@@ -525,7 +528,10 @@ fn trim_parameter_body(content: &str) -> &str {
     }
 }
 
-fn parameter_value(content: &str) -> Result<(Value, Vec<Rewrite>), RepairError> {
+fn parameter_value(
+    content: &str,
+    options: RepairOptions,
+) -> Result<(Value, Vec<Rewrite>), RepairError> {
     let trimmed = content.trim();
     // `{` and `[` with no body are cut-off containers. A repaired string is
     // file text: `"use strict";` must keep the quotes and the semicolon.
@@ -535,7 +541,7 @@ fn parameter_value(content: &str) -> Result<(Value, Vec<Rewrite>), RepairError> 
             "xml parameter container is truncated".into(),
         ));
     }
-    match crate::repair_json(trimmed) {
+    match crate::repair_json_with(trimmed, options) {
         RepairOutcome::Valid(value)
             if value.is_object() || value.is_array() || value.is_string() =>
         {

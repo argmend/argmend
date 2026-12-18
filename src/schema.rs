@@ -19,6 +19,10 @@ const PATH_KEYS: &[&str] = &["path", "file", "file_path", "filepath", "path_name
 /// `serde_json` uses the same number when it parses a string.
 pub(crate) const NORMALIZE_DEPTH_LIMIT: usize = 128;
 
+/// Copies of local `$ref` targets one schema walk may make.
+/// Two uses of one leaf stay inlined. A balanced fan-out does not.
+pub(crate) const LOCAL_REF_CLONE_LIMIT: usize = 32;
+
 /// Apply a tool schema to an already-parsed value.
 ///
 /// `Ok` means this crate produced a value. It does not mean the schema
@@ -34,7 +38,10 @@ pub(crate) const NORMALIZE_DEPTH_LIMIT: usize = 128;
 /// leaves [`RepairOptions::wrap_scalar`] off. [`normalize_with`] takes
 /// the same switches. Path backslashes, alias renames, and truncation
 /// stay on unless the caller turns them off. A local `#/$defs` or
-/// `#/definitions` ref is resolved. `$defs`, `definitions`, and annotation
+/// `#/definitions` ref is resolved. A ref already being expanded stays
+/// `$ref`, so a cycle is not copied. Annotation siblings on that edge,
+/// such as `default`, stay as written. Copying more than 32 local ref
+/// targets is an error. `$defs`, `definitions`, and annotation
 /// keys other than `const` and `enum` do not count as sibling keywords.
 /// Any other `$ref`, and `$dynamicRef`,
 /// are not. They do not veto a sibling `type`, and
@@ -62,7 +69,8 @@ pub(crate) const NORMALIZE_DEPTH_LIMIT: usize = 128;
 /// refusal applies when the object is open. An unresolved `$ref` or
 /// `$dynamicRef` on this object, or on one of those branches, blocks
 /// dropping a key. A local `#/$defs` or `#/definitions` ref is resolved.
-/// Any other ref is not.
+/// A ref already being expanded stays `$ref`. Copying more than 32 local
+/// ref targets is an error. Any other ref is not.
 pub fn normalize(value: &Value, schema: &Value) -> Result<Repaired, RepairError> {
     normalize_with(value, schema, RepairOptions::default())
 }
@@ -100,7 +108,7 @@ pub fn normalize_with(
         return Err(RepairError::Unfixable("value is nested too deeply".into()));
     }
     let resolved = resolve_schema(schema)?;
-    let owned = inline_local_refs(resolved, schema);
+    let owned = inline_local_refs(resolved, schema)?;
     let (next, rewrites) = normalize_child(value, &owned, options)?;
     Ok(Repaired {
         value: next,
@@ -2917,7 +2925,7 @@ pub(crate) fn resolve_schema(schema: &Value) -> Result<&Value, RepairError> {
 pub(crate) fn schema_with_local_refs(schema: &Value) -> Result<Value, RepairError> {
     let resolved = resolve_schema(schema)?;
     let viewed = schema_view(resolved);
-    Ok(inline_local_refs(viewed, schema))
+    inline_local_refs(viewed, schema)
 }
 
 pub(crate) fn schema_view(schema: &Value) -> &Value {
@@ -3390,21 +3398,30 @@ fn ignorable_ref_sibling(key: &str) -> bool {
     is_schema_annotation(key) && key != "const" && key != "enum"
 }
 
-fn inline_local_refs(resolved: &Value, root: &Value) -> Value {
+fn inline_local_refs(resolved: &Value, root: &Value) -> Result<Value, RepairError> {
     let mut owned = resolved.clone();
-    inline_refs(&mut owned, root, resolved, 0);
-    owned
+    let mut expanding = Vec::new();
+    let mut clones = 0usize;
+    inline_refs(&mut owned, root, resolved, 0, &mut expanding, &mut clones)?;
+    Ok(owned)
 }
 
-fn inline_refs(node: &mut Value, root: &Value, resolved: &Value, depth: usize) {
+fn inline_refs(
+    node: &mut Value,
+    root: &Value,
+    resolved: &Value,
+    depth: usize,
+    expanding: &mut Vec<*const Value>,
+    clones: &mut usize,
+) -> Result<(), RepairError> {
     if depth > 32 {
-        return;
+        return Ok(());
     }
     if let Some(items) = node.as_array_mut() {
         for item in items {
-            inline_refs(item, root, resolved, depth + 1);
+            inline_refs(item, root, resolved, depth + 1, expanding, clones)?;
         }
-        return;
+        return Ok(());
     }
     let reference = node
         .as_object()
@@ -3415,9 +3432,25 @@ fn inline_refs(node: &mut Value, root: &Value, resolved: &Value, depth: usize) {
     if let Some(reference) = reference
         && let Some(target) = local_def(root, resolved, &reference)
     {
+        // Percent-encoding and `~` escapes can spell one definition two
+        // ways. The stack is that value, not the spelling.
+        // A target already on the walk is a cycle. Leave this node as
+        // written, including annotation siblings such as `default`.
+        let target_id = std::ptr::from_ref(target);
+        if expanding.contains(&target_id) {
+            return Ok(());
+        }
+        if *clones >= LOCAL_REF_CLONE_LIMIT {
+            return Err(RepairError::Unfixable(
+                "schema ref expansion is too large".into(),
+            ));
+        }
+        *clones += 1;
+        expanding.push(target_id);
         *node = target.clone();
-        inline_refs(node, root, resolved, depth + 1);
-        return;
+        inline_refs(node, root, resolved, depth + 1, expanding, clones)?;
+        expanding.pop();
+        return Ok(());
     }
     let keys: Vec<String> = node
         .as_object()
@@ -3428,9 +3461,10 @@ fn inline_refs(node: &mut Value, root: &Value, resolved: &Value, depth: usize) {
             continue;
         }
         if let Some(child) = node.as_object_mut().and_then(|map| map.get_mut(&key)) {
-            inline_refs(child, root, resolved, depth + 1);
+            inline_refs(child, root, resolved, depth + 1, expanding, clones)?;
         }
     }
+    Ok(())
 }
 
 fn local_def<'a>(root: &'a Value, resolved: &'a Value, reference: &str) -> Option<&'a Value> {
