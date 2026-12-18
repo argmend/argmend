@@ -53,10 +53,10 @@ pub(crate) fn without_trailing_prose(text: &str) -> Option<String> {
         return None;
     }
     // `[TODO] fix it` becomes `["TODO"] fix it` after bare-word quoting.
-    // Those words are the text, not a sentence after a JSON value.
+    // A one-element string drops that tail only when the string contains `.`.
     if let Value::Array(items) = &value
         && items.len() == 1
-        && items[0].is_string()
+        && items[0].as_str().is_some_and(|text| !text.contains('.'))
     {
         return None;
     }
@@ -68,7 +68,8 @@ pub(crate) fn without_trailing_prose(text: &str) -> Option<String> {
     Some(text[..offset].trim_end().to_string())
 }
 
-/// `tail` is a sentence, not another JSON value.
+/// `tail` is a sentence, a colon label, one path, or a one-dot filename.
+/// A second JSON value, a hostname, and a single-quoted string stay.
 fn suffix_is_only_prose(tail: &str) -> bool {
     let rest = tail.trim();
     if rest.is_empty()
@@ -77,37 +78,147 @@ fn suffix_is_only_prose(tail: &str) -> bool {
         || rest.contains('}')
         || rest.contains(']')
         || rest.contains('`')
-        || rest.contains(':')
     {
         return false;
     }
-    let Some(first) = rest.chars().next() else {
+    prose_tokens(rest)
+}
+
+fn prose_tokens(rest: &str) -> bool {
+    tokens_from(rest, false)
+}
+
+fn tokens_from(mut rest: &str, mut after_label: bool) -> bool {
+    loop {
+        rest = rest.trim_start();
+        let Some(first) = rest.chars().next() else {
+            return false;
+        };
+        if first.is_ascii_digit()
+            || matches!(first, '\'' | '-' | '+' | ';' | ',' | ':' | '/' | '}' | ']')
+        {
+            return false;
+        }
+        if first == '"' {
+            if let Some(after) = quoted_label_remainder(rest) {
+                rest = after;
+                after_label = true;
+                continue;
+            }
+            // `C:\src\a.rs` is quoted as `"C":"\\src\\a.rs"` before this check.
+            if after_label && let Some(after) = path_string_remainder(rest) {
+                if after.trim().is_empty() {
+                    return true;
+                }
+                rest = after;
+                after_label = false;
+                continue;
+            }
+            return false;
+        }
+        if let Some(after) = bare_label_remainder(rest) {
+            rest = after;
+            after_label = true;
+            continue;
+        }
+        let (token, after) = split_token(rest);
+        if is_path_token(token) || is_one_dot_filename(token) {
+            if after.trim().is_empty() {
+                return true;
+            }
+            rest = after;
+            after_label = false;
+            continue;
+        }
+        if rest.contains(':') {
+            return false;
+        }
+        return sentence_word(rest);
+    }
+}
+
+/// A JSON string whose text is a path. The slice after that string is returned.
+fn path_string_remainder(rest: &str) -> Option<&str> {
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
+    let text = value.as_str()?;
+    if !is_path_token(text) && !text.contains('\\') && !text.contains('/') {
+        return None;
+    }
+    rest.get(stream.byte_offset()..)
+}
+
+/// `"word":` with the colon immediately after that one quoted token.
+fn quoted_label_remainder(rest: &str) -> Option<&str> {
+    let body = rest.strip_prefix('"')?;
+    let end = body.find('"')?;
+    let word = &body[..end];
+    if word.is_empty() || word.contains(':') || word.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let after = body[end + 1..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    if after.is_empty() { None } else { Some(after) }
+}
+
+/// `word:` with the colon immediately after that one bare token.
+fn bare_label_remainder(rest: &str) -> Option<&str> {
+    let end = rest
+        .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .unwrap_or(rest.len());
+    if end == 0 || json_literal(&rest[..end]) {
+        return None;
+    }
+    let after = rest[end..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    if after.is_empty() { None } else { Some(after) }
+}
+
+fn split_token(rest: &str) -> (&str, &str) {
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (&rest[..end], &rest[end..])
+}
+
+fn is_path_token(token: &str) -> bool {
+    token.starts_with("./")
+        || token.starts_with(".\\")
+        || token.starts_with("../")
+        || token.starts_with("..\\")
+        || token.starts_with('\\')
+        || drive_token(token)
+}
+
+fn drive_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(letter) = chars.next() else {
         return false;
     };
-    if first.is_ascii_digit()
-        || matches!(
-            first,
-            '"' | '\'' | '-' | '+' | ';' | ',' | ':' | '/' | '}' | ']'
-        )
-    {
+    letter.is_ascii_alphabetic()
+        && chars.next() == Some(':')
+        && matches!(chars.next(), Some('\\') | Some('/'))
+}
+
+/// `file.txt` has one dot and no slash. `www.example.com` has two dots.
+fn is_one_dot_filename(token: &str) -> bool {
+    let Some((left, right)) = token.split_once('.') else {
         return false;
-    }
-    // `./notes.txt` and `..\a.txt` are file names. `... done` is still a sentence.
-    if rest.starts_with("./")
-        || rest.starts_with(".\\")
-        || rest.starts_with("../")
-        || rest.starts_with("..\\")
-    {
-        return false;
-    }
-    // `\notes.txt` and `\\server\share` are paths. A sentence does not start with `\`.
-    if rest.starts_with('\\') {
-        return false;
-    }
+    };
+    !left.is_empty()
+        && !right.is_empty()
+        && !right.contains('.')
+        && left
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && right
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn sentence_word(rest: &str) -> bool {
     let word_end = rest
         .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
         .unwrap_or(rest.len());
-    // `www.example.com` and `file.txt` are not a sentence. `Done.` still is.
+    // `www.example.com` is not a sentence. `Done.` and `... done` still are.
     if rest.as_bytes().get(word_end) == Some(&b'.')
         && rest[word_end + 1..]
             .chars()
@@ -116,8 +227,11 @@ fn suffix_is_only_prose(tail: &str) -> bool {
     {
         return false;
     }
-    let word = &rest[..word_end];
-    !matches!(
+    !json_literal(&rest[..word_end])
+}
+
+fn json_literal(word: &str) -> bool {
+    matches!(
         word,
         "true" | "false" | "null" | "True" | "False" | "None" | "undefined" | "NaN" | "Infinity"
     )

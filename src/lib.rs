@@ -237,12 +237,15 @@ pub enum RepairError {
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
 /// unquoted path stay. A bare `0x10` still becomes 16.
 /// A sentence after one object or array is removed, as in `{"a": 1}`
-/// followed by `Done.`. A one-element array of a string keeps that tail,
-/// so `[TODO] fix it` stays unfixable. A dotted name such as `file.txt`
-/// or `www.example.com` is not that sentence. A word with no dot, such as
-/// `Makefile`, is still removed. A UNC path, a root path such as
-/// `\notes.txt`, a relative path such as `./notes.txt`, and a
-/// single-quoted string are not that sentence.
+/// followed by `Done.`. A label with a colon after a finished object is
+/// removed. One trailing path after a finished object is removed, including
+/// a relative path, a root path, a UNC path, a drive path, and a filename
+/// with one dot. `www.example.com` is not that path. A trailing filename
+/// that equals a string already in the object is removed, which is the same
+/// result as any other one-dot filename. A JSON array of one string, written
+/// with brackets, drops a following sentence when that string contains a dot.
+/// `[TODO] fix it` stays unfixable. A single-quoted string is not that
+/// sentence. A word with no dot, such as `Makefile`, is still removed.
 /// The same sentence before the value, as in
 /// `Here is the call: {"a": 1}`, stays unfixable. A markdown fence that
 /// starts the input is unwrapped when the only text after it is empty,
@@ -879,10 +882,18 @@ mod tests {
             repair_json("{\"a\":1} b: 2"),
             RepairOutcome::Unfixable(_)
         ));
-        assert!(matches!(
-            repair_json("{\"a\":1}\nNote: done"),
-            RepairOutcome::Unfixable(_)
-        ));
+        match repair_json("{\"a\":1}\nNote: done") {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value["a"], 1);
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail == "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("a colon label is prose -> {other:?}"),
+        }
         assert!(matches!(
             repair_json("{\"a\":1} true"),
             RepairOutcome::Unfixable(_)
@@ -5511,10 +5522,6 @@ mod tests {
             repair_json(r#"{"a":1} www.example.com"#),
             RepairOutcome::Unfixable(_)
         ));
-        assert!(matches!(
-            repair_json(r#"{"a":1} file.txt"#),
-            RepairOutcome::Unfixable(_)
-        ));
         match repair_json("{\"a\": 1}\nThanks") {
             RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
             other => panic!("Thanks is still prose -> {other:?}"),
@@ -5527,22 +5534,145 @@ mod tests {
 
     #[test]
     fn a_relative_path_or_quoted_string_after_json_is_not_prose() {
+        for raw in ["{\"a\":1} 'hello'", "```json\n{\"a\": 1}\n```\n'hello'"] {
+            let outcome = repair_json(raw);
+            assert!(
+                matches!(outcome, RepairOutcome::Unfixable(_)),
+                "{raw:?} -> {outcome:?}"
+            );
+        }
+        // The name is historical for this one repair. The fence note is the
+        // only rewrite: unwrap_fence returns before the prose note.
+        match repair_json("```json\n{\"a\": 1}\n```\n./notes.txt") {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value, json!({"a": 1}));
+                assert!(
+                    repairs.iter().any(|item| {
+                        item.kind == RewriteKind::Fence && item.detail == "unwrapped markdown fence"
+                    }),
+                    "{repairs:?}"
+                );
+                assert!(
+                    repairs
+                        .iter()
+                        .all(|item| item.detail != "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("fenced path -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_trailing_copy_of_a_string_value_is_prose() {
+        // #312: other.rs is the same one-dot filename as file.txt, so it is
+        // removed even though #298 listed that shape as unfixable.
+        for raw in [r#"{"path":"a.rs"} a.rs"#, r#"{"path":"a.rs"} other.rs"#] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert_eq!(value["path"], "a.rs", "{raw} -> {value}");
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail == "removed trailing prose"),
+                        "{raw} {repairs:?}"
+                    );
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_trailing_path_after_one_object_is_prose() {
         for raw in [
-            "{\"a\":1} ./notes.txt",
-            "{\"a\":1} ../temp\\a.txt",
-            "{\"a\":1} .\\notes.txt",
-            "{\"a\":1} 'hello'",
-            "```json\n{\"a\": 1}\n```\n./notes.txt",
-            "```json\n{\"a\": 1}\n```\n../temp\\a.txt",
-            "```json\n{\"a\": 1}\n```\n.\\notes.txt",
-            "```json\n{\"a\": 1}\n```\n'hello'",
-            "{\"a\":1} \\notes.txt",
-            "{\"a\":1} \\\\server\\share",
-            "{\"a\":1} \\nnotes.txt",
-            "```json\n{\"a\": 1}\n```\n\\notes.txt",
-            "```json\n{\"a\": 1}\n```\n\\\\server\\share",
-            "{a: {b: 1} \\\\server\\share",
+            r#"{"a":1} file.txt"#,
+            r#"{"a":1} ./notes.txt"#,
+            r#"{"path":"a.rs"} ./a.rs"#,
+            r#"{"a":1} ../temp\a.txt"#,
+            r#"{"a":1} .\notes.txt"#,
+            r#"{"a":1} \notes.txt"#,
+            r#"{"a":1} \\server\share"#,
+            r#"{"path":"a.rs"} C:\src\a.rs"#,
+            r#"{"a":1} \nnotes.txt"#,
         ] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail == "removed trailing prose"),
+                        "{raw} {repairs:?}"
+                    );
+                    assert!(
+                        value.get("b").is_none(),
+                        "{raw} kept a second value {value}"
+                    );
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+        match repair_json(r#"{"a":1} ./notes.txt"#) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("{other:?}"),
+        }
+        match repair_json(r#"{"path":"a.rs"} C:\src\a.rs"#) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["path"], "a.rs"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_trailing_label_after_one_object_is_prose() {
+        for raw in [r#"{"a":1} See: note"#, r#"{"a":1} "b": later"#] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert_eq!(value["a"], 1, "{raw} -> {value}");
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail == "removed trailing prose"),
+                        "{raw} {repairs:?}"
+                    );
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+        for raw in [
+            r#"{"a":1} "hello""#,
+            r#"{"a":1} "a:b""#,
+            r#"{"a":1} {"b":2}"#,
+        ] {
+            let outcome = repair_json(raw);
+            assert!(
+                matches!(outcome, RepairOutcome::Unfixable(_)),
+                "{raw:?} -> {outcome:?}"
+            );
+        }
+        match repair_json("{a: 1 b: 2}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["a"], 1);
+                assert_eq!(value["b"], 2);
+            }
+            other => panic!("open object commas -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sentence_after_a_one_element_string_array_is_prose() {
+        match repair_json(r#"["a.rs"] then edit"#) {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value, json!(["a.rs"]));
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail == "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("dotted array tail -> {other:?}"),
+        }
+        for raw in ["[TODO] fix it", r#"["TODO"] fix it"#, r#"["a.rs"] {"b":2}"#] {
             let outcome = repair_json(raw);
             assert!(
                 matches!(outcome, RepairOutcome::Unfixable(_)),

@@ -1376,6 +1376,85 @@ proptest! {
     }
 }
 
+fn object_tail_reason(raw: &str, key: &str, expected: &Value) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, repairs } => {
+            if value.get(key) != Some(expected) {
+                return Some(format!("{raw} -> {value}"));
+            }
+            if !repairs
+                .iter()
+                .any(|item| item.detail == "removed trailing prose")
+            {
+                return Some(format!("{raw} missing prose note"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+fn array_tail_reason(raw: &str, item: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, repairs } => {
+            if value
+                .as_array()
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                != Some(item)
+            {
+                return Some(format!("{raw} -> {value}"));
+            }
+            if !repairs
+                .iter()
+                .any(|item| item.detail == "removed trailing prose")
+            {
+                return Some(format!("{raw} missing prose note"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+fn stays_unfixable(raw: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Unfixable(_) => None,
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_trailing_tail() {
+    let one = Value::String("a.rs".to_string());
+    assert_eq!(
+        object_tail_reason(r#"{"path":"a.rs"} ../a.rs"#, "path", &one),
+        None
+    );
+    assert_eq!(stays_unfixable(r#"{"a":1} www.example.com"#), None);
+    assert_eq!(stays_unfixable(r#"{"a":1} 'hello'"#), None);
+    assert_eq!(stays_unfixable("[TODO] fix it"), None);
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_trailing_tail_is_prose(letter in "[CDE]", word in "[a-z]{1,4}") {
+        prop_assume!(!matches!(word.as_str(), "true" | "null"));
+        let path = Value::String("a.rs".to_string());
+        let relative = format!(r#"{{"path":"a.rs"}} ../{word}.rs"#);
+        prop_assert_eq!(object_tail_reason(&relative, "path", &path), None);
+        let drive = format!(r#"{{"path":"a.rs"}} {letter}:\a.rs"#);
+        prop_assert_eq!(object_tail_reason(&drive, "path", &path), None);
+        let number = Value::from(1);
+        let label = format!(r#"{{"a":1}} {word}: note"#);
+        prop_assert_eq!(object_tail_reason(&label, "a", &number), None);
+        let array = format!(r#"["{word}.txt"] done now"#);
+        prop_assert_eq!(array_tail_reason(&array, &format!("{word}.txt")), None);
+    }
+}
+
 fn triple_quote_reason(raw: &str, expected: &str) -> Option<String> {
     match repair_json(raw) {
         RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
