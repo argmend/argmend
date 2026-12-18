@@ -226,12 +226,17 @@ pub enum RepairError {
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
 /// unquoted path stay. A bare `0x10` still becomes 16.
 /// A sentence after one object or array is removed, as in `{"a": 1}`
-/// followed by `Done.`. A hostname, a filename, a UNC path, a root path
-/// such as `\notes.txt`, a relative path such as `./notes.txt`, and a
+/// followed by `Done.`. A one-element array of a string keeps that tail,
+/// so `[TODO] fix it` stays unfixable. A dotted name such as `file.txt`
+/// or `www.example.com` is not that sentence. A word with no dot, such as
+/// `Makefile`, is still removed. A UNC path, a root path such as
+/// `\notes.txt`, a relative path such as `./notes.txt`, and a
 /// single-quoted string are not that sentence.
 /// The same sentence before the value, as in
 /// `Here is the call: {"a": 1}`, stays unfixable. A markdown fence that
-/// starts the input is unwrapped. A word before that fence stays unfixable.
+/// starts the input is unwrapped when the only text after it is empty,
+/// a comment, or a sentence. A second JSON value after that fence stays
+/// unfixable. A word before that fence stays unfixable.
 /// A `<tool_call>` tag around the value stays unfixable. A second JSON value
 /// stays unfixable. [`repair_json_with`] can take one object or array after
 /// that prose or tag. Two JSON values are still not guessed. A string or a
@@ -835,6 +840,17 @@ mod tests {
                 assert_eq!(value, json!([1, 2]));
             }
             other => panic!("expected Repaired, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                repair_json("[\"hello\"] Done."),
+                RepairOutcome::Unfixable(_)
+            ),
+            "a one-element string array keeps the tail"
+        );
+        match repair_json("{\"a\": 1} Makefile") {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("a word with no dot is prose -> {other:?}"),
         }
         assert!(matches!(
             repair_json("{\"a\":1}{\"b\":2}"),
