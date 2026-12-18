@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use argmend::{RepairOutcome, RepairRequest, normalize, repair_args, repair_json};
+use argmend::{RepairOutcome, RepairRequest, normalize, preview_args, repair_args, repair_json};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -1165,6 +1165,25 @@ fn checker_rejects_a_short_string_that_was_coerced_away() {
     assert!(rewritten_violation(&schema, &json!("100000"), &json!(100000)).is_none());
 }
 
+#[test]
+fn a_string_property_is_not_an_object_after_all_of() {
+    let schema = json!({
+        "allOf": [{
+            "properties": {
+                "b": {
+                    "properties": {"n": {"type": "integer"}},
+                    "type": "object"
+                }
+            }
+        }],
+        "properties": {"b": {"type": "string"}},
+        "type": "object",
+        "unevaluatedProperties": false
+    });
+    let value = json!({"a": null, "b": {"a": null, "n": "1"}});
+    assert!(normalize(&value, &schema).is_err());
+}
+
 proptest! {
     #![proptest_config(cases(256))]
 
@@ -1243,5 +1262,600 @@ proptest! {
             "schema={schema}\nbefore={value}\nafter={}\nreason={violation:?}",
             repaired.value
         );
+    }
+}
+
+fn colon_value_reason(raw: &str, forbidden_key: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            let Some(object) = value.as_object() else {
+                return Some(format!("colon value {raw} is not an object"));
+            };
+            if object.len() != 1 {
+                return Some(format!("colon value {raw} has {} keys", object.len()));
+            }
+            let Some(text) = object.values().next().and_then(Value::as_str) else {
+                return Some(format!("colon value {raw} is not a string"));
+            };
+            if !text.contains(":\\") && !text.contains("://") {
+                return Some(format!("colon value {raw} dropped the path"));
+            }
+            if object.contains_key(forbidden_key) {
+                return Some(format!("colon value {raw} kept key {forbidden_key}"));
+            }
+            None
+        }
+        other => Some(format!("colon value {raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_colon_in_a_value() {
+    let raw = "{note: see http://example.com/a}";
+    assert_eq!(colon_value_reason(raw, "http"), None, "{raw}");
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } => {
+            assert_eq!(value["note"], "see http://example.com/a");
+        }
+        other => panic!("{raw} -> {other:?}"),
+    }
+}
+
+fn xml_shape_reason(raw: &str, name: &str, body: &str, prose: bool) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, repairs } => {
+            let Some(text) = value.get(name).and_then(Value::as_str) else {
+                return Some(format!("{raw} missing {name}"));
+            };
+            if text != body {
+                return Some(format!("{raw} -> {text:?}"));
+            }
+            let noted = repairs
+                .iter()
+                .any(|item| item.detail == "removed trailing prose");
+            if noted != prose {
+                return Some(format!("{raw} prose note {noted}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+fn xml_between_tags_reason(raw: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Unfixable(reason)
+            if reason.contains("trailing text after xml parameters") =>
+        {
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_xml_parameter() {
+    assert_eq!(
+        xml_shape_reason(
+            r#"<parameter name=path note="x">src</parameter>"#,
+            "path",
+            "src",
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        xml_shape_reason(
+            r#"<parameter name="file">a.rs</parameter> thanks"#,
+            "file",
+            "a.rs",
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        xml_between_tags_reason(
+            r#"<parameter name="a">1</parameter> and <parameter name="b">2</parameter>"#
+        ),
+        None
+    );
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn xml_parameter_shapes_keep_the_name(
+        shorthand in proptest::bool::ANY,
+        attribute in proptest::bool::ANY,
+        self_close in proptest::bool::ANY,
+        tail in proptest::bool::ANY,
+        name in "[a-z]{1,4}",
+        body in "[a-z]{1,4}",
+    ) {
+        let attr = if attribute { " note=\"x\"" } else { "" };
+        let raw = if self_close {
+            if shorthand {
+                format!("<parameter=\"{name}\"{attr}/>")
+            } else {
+                format!("<parameter name={name}{attr}/>")
+            }
+        } else if shorthand {
+            format!("<parameter=\"{name}\"{attr}>{body}</parameter>")
+        } else {
+            format!("<parameter name={name}{attr}>{body}</parameter>")
+        };
+        let raw = if tail {
+            format!("{raw} thanks")
+        } else {
+            raw
+        };
+        let expected = if self_close { "" } else { body.as_str() };
+        prop_assert_eq!(xml_shape_reason(&raw, &name, expected, tail), None);
+    }
+}
+
+fn object_tail_reason(raw: &str, key: &str, expected: &Value) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, repairs } => {
+            if value.get(key) != Some(expected) {
+                return Some(format!("{raw} -> {value}"));
+            }
+            if !repairs
+                .iter()
+                .any(|item| item.detail == "removed trailing prose")
+            {
+                return Some(format!("{raw} missing prose note"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+fn array_tail_reason(raw: &str, item: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, repairs } => {
+            if value
+                .as_array()
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                != Some(item)
+            {
+                return Some(format!("{raw} -> {value}"));
+            }
+            if !repairs
+                .iter()
+                .any(|item| item.detail == "removed trailing prose")
+            {
+                return Some(format!("{raw} missing prose note"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+fn stays_unfixable(raw: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Unfixable(_) => None,
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_trailing_tail() {
+    let one = Value::String("a.rs".to_string());
+    assert_eq!(
+        object_tail_reason(r#"{"path":"a.rs"} ../a.rs"#, "path", &one),
+        None
+    );
+    assert_eq!(stays_unfixable(r#"{"a":1} www.example.com"#), None);
+    assert_eq!(stays_unfixable(r#"{"a":1} 'hello'"#), None);
+    assert_eq!(stays_unfixable("[TODO] fix it"), None);
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_trailing_tail_is_prose(letter in "[CDE]", word in "[a-z]{1,4}") {
+        prop_assume!(!matches!(word.as_str(), "true" | "null"));
+        let path = Value::String("a.rs".to_string());
+        let relative = format!(r#"{{"path":"a.rs"}} ../{word}.rs"#);
+        prop_assert_eq!(object_tail_reason(&relative, "path", &path), None);
+        let drive = format!(r#"{{"path":"a.rs"}} {letter}:\a.rs"#);
+        prop_assert_eq!(object_tail_reason(&drive, "path", &path), None);
+        let number = Value::from(1);
+        let label = format!(r#"{{"a":1}} {word}: note"#);
+        prop_assert_eq!(object_tail_reason(&label, "a", &number), None);
+        let array = format!(r#"["{word}.txt"] done now"#);
+        prop_assert_eq!(array_tail_reason(&array, &format!("{word}.txt")), None);
+    }
+}
+
+fn typed_token_reason(raw: &str, schema: &Value, key: &str, expected: &Value) -> Option<String> {
+    let request = RepairRequest::new("tool", raw, Some(schema));
+    match repair_args(&request) {
+        Ok(repaired) => {
+            if repaired.value.get(key) != Some(expected) {
+                return Some(format!("{raw} -> {}", repaired.value));
+            }
+            None
+        }
+        Err(err) => Some(format!("{raw} -> {err}")),
+    }
+}
+
+#[test]
+fn neighbor_typed_token() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"command": {"type": "string"}}
+    });
+    let text = Value::String("0x00ff".to_string());
+    assert_eq!(
+        typed_token_reason("{command: 0x00ff}", &schema, "command", &text),
+        None
+    );
+    assert!(matches!(
+        repair_json("{command: echo hi}"),
+        RepairOutcome::Unfixable(_)
+    ));
+    let union = json!({
+        "type": "object",
+        "properties": {"n": {"type": ["string", "integer"]}}
+    });
+    let kept = normalize(&json!({"n": "3s"}), &union).expect("union");
+    assert_eq!(kept.value["n"], "3s");
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_typed_token_follows_the_property(
+        hex in "[0-9a-f]{1,4}",
+        seconds in 1u8..20,
+        word in "Yes|No",
+    ) {
+        let string_schema = json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}}
+        });
+        let text = Value::String(format!("0x{hex} go"));
+        let raw = format!("{{command: 0x{hex} go}}");
+        prop_assert_eq!(typed_token_reason(&raw, &string_schema, "command", &text), None);
+        let integer_schema = json!({
+            "type": "object",
+            "properties": {"timeout": {"type": "integer"}}
+        });
+        let number = Value::from(seconds);
+        let raw = format!("{{timeout: {seconds}s}}");
+        prop_assert_eq!(typed_token_reason(&raw, &integer_schema, "timeout", &number), None);
+        let boolean_schema = json!({
+            "type": "object",
+            "properties": {"force": {"type": "boolean"}}
+        });
+        let bit = Value::Bool(word == "Yes");
+        let raw = format!("{{force: {word}}}");
+        prop_assert_eq!(typed_token_reason(&raw, &boolean_schema, "force", &bit), None);
+        let enum_schema = json!({
+            "type": "object",
+            "properties": {"op": {"type": "string", "enum": ["add", "list"]}}
+        });
+        let member = Value::String("list".to_string());
+        prop_assert_eq!(
+            typed_token_reason("{op: List}", &enum_schema, "op", &member),
+            None
+        );
+    }
+}
+
+fn path_fold_reason(key: &str, renamed: bool) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}}
+    });
+    let value = json!({key: "a.rs"});
+    match normalize(&value, &schema) {
+        Ok(repaired) => {
+            if renamed {
+                if repaired.value.get("path").and_then(Value::as_str) != Some("a.rs") {
+                    return Some(format!("{key} -> {}", repaired.value));
+                }
+                return None;
+            }
+            if repaired.value.get(key).and_then(Value::as_str) != Some("a.rs") {
+                return Some(format!("{key} renamed {}", repaired.value));
+            }
+            None
+        }
+        Err(err) => Some(format!("{key} -> {err}")),
+    }
+}
+
+#[test]
+fn neighbor_path_fold() {
+    assert_eq!(path_fold_reason("File-Path", true), None);
+    assert_eq!(path_fold_reason("fileName", false), None);
+    assert_eq!(path_fold_reason("cmd", false), None);
+    let two = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "file": {"type": "string"}
+        }
+    });
+    assert!(normalize(&json!({"filepath": "a.rs"}), &two).is_err());
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_folded_path_key_renames_to_path(key in "File-Path|FILEPATH|pathName|filename") {
+        prop_assert_eq!(path_fold_reason(&key, true), None);
+    }
+}
+
+fn ipv4_reason(text: &str, bad: bool) -> Option<String> {
+    let schema = json!({"type": "string", "format": "ipv4"});
+    match normalize(&json!(text), &schema) {
+        Ok(repaired) if !bad && repaired.value == text => None,
+        Err(err) if bad && err.to_string().contains("value does not match format") => None,
+        other => Some(format!("{text} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_format_and_property_names() {
+    assert_eq!(ipv4_reason("999.1.1.1", true), None);
+    assert_eq!(ipv4_reason("127.0.0.1", false), None);
+    let date = json!({"type": "string", "format": "date"});
+    let err = normalize(&json!("b"), &date).expect_err("date");
+    assert!(
+        err.to_string().contains("format was not evaluated"),
+        "{err}"
+    );
+    let names = json!({"propertyNames": {"pattern": "^a"}});
+    assert!(normalize(&json!({"b": 1}), &names).is_err());
+    assert!(normalize(&json!({"a": 1}), &names).is_ok());
+    let length = json!({"propertyNames": {"maxLength": 1}});
+    assert!(normalize(&json!({"ab": 1}), &length).is_ok());
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_bad_ipv4_octet_is_rejected(octet in 0u16..300u16) {
+        let text = format!("999.1.1.{octet}");
+        prop_assert_eq!(ipv4_reason(&text, true), None);
+    }
+}
+
+fn triple_quote_reason(raw: &str, expected: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            let Some(text) = value.get("content").and_then(Value::as_str) else {
+                return Some(format!("{raw} has no content"));
+            };
+            if text != expected {
+                return Some(format!("{raw} -> {text:?}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_triple_quote_escape() {
+    assert_eq!(
+        triple_quote_reason(r#"{"content": """hello\tworld"""}"#, "hello\tworld"),
+        None
+    );
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_triple_quoted_escape_is_the_control(letter in "[ntrbf]") {
+        let control = match letter.as_str() {
+            "n" => "\n",
+            "t" => "\t",
+            "r" => "\r",
+            "b" => "\u{0008}",
+            "f" => "\u{000c}",
+            _ => "",
+        };
+        prop_assert_ne!(control, "");
+        let raw = format!("{{\"content\": \"\"\"hello\\{letter}world\"\"\"}}");
+        let expected = format!("hello{control}world");
+        prop_assert_eq!(triple_quote_reason(&raw, &expected), None);
+    }
+}
+
+fn final_backslash_reason(raw: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            let Some(text) = value
+                .as_object()
+                .and_then(|object| object.values().find_map(Value::as_str))
+            else {
+                return Some(format!("{raw} has no string"));
+            };
+            if !text.ends_with('\\') {
+                return Some(format!("{raw} -> {text:?}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_final_backslash() {
+    assert_eq!(
+        final_backslash_reason(r#"{"content":"ends with \", "n": 1}"#),
+        None
+    );
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_final_backslash_stays_one_character(key in "[a-z]{1,3}") {
+        let raw = format!("{{\"{key}\":\"ends with \\\"}}");
+        prop_assert_eq!(final_backslash_reason(&raw), None);
+    }
+}
+
+fn escape_beside_path_reason(letter: char) -> Option<String> {
+    let control = match letter {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        'b' => '\u{0008}',
+        'f' => '\u{000c}',
+        _ => return Some(format!("unknown escape {letter}")),
+    };
+    let raw = format!("{{\"content\":\"C:\\temp\\a.txt\\{letter}more\"}}");
+    match repair_json(&raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            let Some(text) = value.get("content").and_then(Value::as_str) else {
+                return Some(format!("{raw} has no content string"));
+            };
+            let expected = format!("C:\\temp\\a.txt{control}more");
+            if text != expected {
+                return Some(format!("{raw} -> {text:?}, want {expected:?}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_escape_beside_a_path() {
+    assert_eq!(escape_beside_path_reason('f'), None);
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn escape_beside_a_path_stays_an_escape(letter in "[ntrbf]") {
+        let ch = letter.chars().next().expect("one letter");
+        prop_assert_eq!(escape_beside_path_reason(ch), None);
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn colon_in_a_value_keeps_the_drive_or_url(
+        letter in "[CDE]",
+        scheme in "http|https|file",
+        word in "[a-z]{1,4}",
+    ) {
+        let drive = format!("{{cmd: {word} {letter}:\\seg\\a.txt}}");
+        prop_assert_eq!(colon_value_reason(&drive, &letter), None);
+        let url = format!("{{note: {word} {scheme}://host/a}}");
+        prop_assert_eq!(colon_value_reason(&url, &scheme), None);
+    }
+}
+
+fn sibling_minimum_reason(minimum: i64) -> Option<String> {
+    let schema = json!({
+        "$ref": "#/$defs/num",
+        "minimum": minimum,
+        "$defs": {"num": {"type": "integer"}}
+    });
+    match normalize(&json!("1"), &schema) {
+        Err(err) if minimum > 1 && err.to_string().contains("bounds") => None,
+        Ok(repaired) if minimum <= 1 && repaired.value == json!(1) => None,
+        other => Some(format!("minimum {minimum} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_local_ref_sibling() {
+    assert_eq!(sibling_minimum_reason(2), None);
+    let dynamic = json!({
+        "$dynamicRef": "#/$defs/num",
+        "$defs": {"num": {"type": "integer"}}
+    });
+    let repaired = normalize(&json!("1"), &dynamic).expect("dynamic");
+    assert_eq!(repaired.value, 1);
+    let remote = json!({"$ref": "https://example.com/other.json"});
+    let err = normalize(&json!("1"), &remote).expect_err("remote");
+    assert_eq!(err.to_string(), "remote ref was not evaluated");
+    assert!(!err.to_string().contains("example.com"));
+    let missing = json!({"$ref": "#/$defs/num", "$defs": {}});
+    let kept = normalize(&json!("1"), &missing).expect("missing");
+    assert_eq!(kept.value, "1");
+    let positive = json!({"$dynamicRef": "#positive"});
+    let kept = normalize(&json!("5"), &positive).expect("anchor");
+    assert_eq!(kept.value, "5");
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_sibling_minimum_uses_the_bounds_sentence(minimum in 2i64..34) {
+        prop_assert_eq!(sibling_minimum_reason(minimum), None);
+    }
+}
+
+fn preview_truncated_reason(col: i64) -> Option<String> {
+    let raw = format!("{{path: \"a.rs\", line: 12, col: {col}");
+    let preview = preview_args(&raw);
+    if preview.complete {
+        return Some(format!("{raw} was complete"));
+    }
+    let Some(value) = preview.value else {
+        return Some(format!("{raw} had no value"));
+    };
+    if value.get("path").and_then(Value::as_str) != Some("a.rs")
+        || value.get("line") != Some(&json!(12))
+        || value.get("col") != Some(&json!(col))
+    {
+        return Some(format!("{raw} -> {value}"));
+    }
+    if !matches!(repair_json(&raw), RepairOutcome::Unfixable(_)) {
+        return Some(format!("{raw} was repaired"));
+    }
+    None
+}
+
+#[test]
+fn neighbor_preview_path_and_trailing_number() {
+    assert_eq!(preview_truncated_reason(3), None);
+    let closed = r#"{"path":"D:\data\a.txt"}"#;
+    let preview = preview_args(closed);
+    assert!(preview.complete, "{preview:?}");
+    match repair_json(closed) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            assert_eq!(preview.value.as_ref(), Some(&value));
+        }
+        other => panic!("{other:?}"),
+    }
+    let open = preview_args(r#"{"path":"C:\dir\a^\notes"#);
+    assert!(open.value.is_none());
+    assert!(!open.complete);
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_truncated_object_keeps_the_last_number(col in 0i64..32) {
+        prop_assert_eq!(preview_truncated_reason(col), None);
     }
 }

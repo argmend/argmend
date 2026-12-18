@@ -13,7 +13,14 @@ use serde_json::{Map, Value};
 
 use crate::{RepairError, RepairOptions, Repaired, Rewrite, RewriteKind};
 
-const PATH_KEYS: &[&str] = &["path", "file", "file_path", "filepath", "path_name"];
+const PATH_KEYS: &[&str] = &[
+    "path",
+    "file",
+    "file_path",
+    "filepath",
+    "path_name",
+    "filename",
+];
 
 /// Arrays and objects nested deeper than this are refused.
 /// `serde_json` uses the same number when it parses a string.
@@ -26,10 +33,13 @@ pub(crate) const LOCAL_REF_CLONE_LIMIT: usize = 32;
 /// Apply a tool schema to an already-parsed value.
 ///
 /// `Ok` means this crate produced a value. It does not mean the schema
-/// accepts that value. An unchanged value can still miss `required`, fail
-/// `format`, or depend on an unresolved `$ref`. A `pattern` mismatch is an
+/// accepts that value. An unchanged value can still miss `required` or
+/// depend on an unresolved `$ref`. `format` and the content keywords are
+/// checked when the schema type includes `string`, and `int64` is checked
+/// on an integer. A format this crate does not know stays `format was not
+/// evaluated`. A `pattern` mismatch is an
 /// error, including inside `oneOf`, `anyOf`, `allOf`, `if`, `not`, and
-/// `contains`, and `format` is still not evaluated.
+/// `contains`.
 ///
 /// A JSON boolean schema `true` returns the value unchanged. `false` is an
 /// error. A string whose text is JSON stays a string when
@@ -38,14 +48,15 @@ pub(crate) const LOCAL_REF_CLONE_LIMIT: usize = 32;
 /// leaves [`RepairOptions::wrap_scalar`] off. [`normalize_with`] takes
 /// the same switches. Path backslashes, alias renames, and truncation
 /// stay on unless the caller turns them off. A local `#/$defs` or
-/// `#/definitions` ref is resolved. A ref already being expanded stays
-/// `$ref`, so a cycle is not copied. Annotation siblings on that edge,
-/// such as `default`, stay as written. Copying more than 32 local ref
-/// targets is an error. `$defs`, `definitions`, and annotation
-/// keys other than `const` and `enum` do not count as sibling keywords.
-/// Any other `$ref`, and `$dynamicRef`,
-/// are not. They do not veto a sibling `type`, and
-/// they do not hide a sibling bound such as `maximum`.
+/// `#/definitions` ref is resolved, including a `$dynamicRef` with that
+/// pointer. A ref already being expanded stays `$ref`, so a cycle is not
+/// copied. Annotation siblings on that edge, such as `default`, stay as
+/// written. Copying more than 32 local ref targets is an error. `$defs`,
+/// `definitions`, and annotation keys other than `const` and `enum` do
+/// not count as sibling keywords. A checkable sibling, such as
+/// `maximum`, is applied to the inlined target. A remote `$ref` or
+/// `$dynamicRef` is an error (`remote ref was not evaluated`) and is not
+/// fetched.
 ///
 /// A `parameters` object is the schema when this object is a tool wrapper,
 /// not a JSON Schema. A schema `type`, `properties`, or another schema
@@ -68,9 +79,10 @@ pub(crate) const LOCAL_REF_CLONE_LIMIT: usize = 32;
 /// rename a key one of those branches lists under `properties`. The same
 /// refusal applies when the object is open. An unresolved `$ref` or
 /// `$dynamicRef` on this object, or on one of those branches, blocks
-/// dropping a key. A local `#/$defs` or `#/definitions` ref is resolved.
-/// A ref already being expanded stays `$ref`. Copying more than 32 local
-/// ref targets is an error. Any other ref is not.
+/// dropping a key. A local `#/$defs` or `#/definitions` ref is resolved,
+/// including a `$dynamicRef` with that pointer. A ref already being
+/// expanded stays `$ref`. Copying more than 32 local ref targets is an
+/// error. A remote `$ref` or `$dynamicRef` is an error and is not fetched.
 pub fn normalize(value: &Value, schema: &Value) -> Result<Repaired, RepairError> {
     normalize_with(value, schema, RepairOptions::default())
 }
@@ -143,7 +155,17 @@ fn normalize_child(
     // string still has to be checked, including when `then` and `else`
     // were both absent and the probe never ran.
     deferred_if_pattern(schema, &next)?;
+    string_keyword_refusal(schema, &next)?;
+    if let Some(reason) = property_names_pattern_refusal(schema, &next) {
+        return Err(RepairError::Ambiguous(reason));
+    }
     if next != *value || !rewrites.is_empty() {
+        if let Some(key) = changed_property_type_miss(schema, value, &next) {
+            return Err(prefix_property_error(
+                key,
+                RepairError::Ambiguous("coerced value does not match the schema type".into()),
+            ));
+        }
         if let Some(reason) = applicator_field_failure(schema, value, &next) {
             return Err(RepairError::Ambiguous(reason));
         }
@@ -1386,6 +1408,33 @@ fn exact_json_number(value: &Value) -> bool {
     true
 }
 
+/// A declared property type still applies after `allOf` rewrites that
+/// property. An object is not a string because a branch coerced a field
+/// inside it.
+fn changed_property_type_miss<'a>(
+    schema: &'a Value,
+    before: &Value,
+    after: &Value,
+) -> Option<&'a str> {
+    let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
+        return None;
+    };
+    let props = schema.get("properties")?.as_object()?;
+    for (key, prop_schema) in props {
+        let (Some(prev), Some(next)) = (before.get(key), after.get(key)) else {
+            continue;
+        };
+        if prev == next {
+            continue;
+        }
+        let types = schema_type_names(prop_schema);
+        if !types.is_empty() && !type_matches(&types, next) {
+            return Some(key.as_str());
+        }
+    }
+    None
+}
+
 /// An `allOf` property or item bound is checked after the outer schema
 /// coerces that value. `if` / `then` / `else` is chosen later, on the
 /// coerced value: the original string can satisfy `if` when the number
@@ -1923,6 +1972,9 @@ fn branch_accepts(schema: &Value, value: &Value) -> bool {
     if value.is_string() && unchecked_string_keyword(schema) {
         return false;
     }
+    if string_keyword_refusal(schema, value).is_err() {
+        return false;
+    }
     // A typed miss and a compile failure both reject the branch.
     // `not`, `contains`, and the `if` probe keep the message themselves.
     if pattern_mismatch(schema, value).is_err() {
@@ -1954,10 +2006,16 @@ fn unchecked_string_keyword(schema: &Value) -> bool {
         if key == "pattern" {
             return pattern_is_unchecked(schema);
         }
-        matches!(
+        if key == "format" {
+            return format_is_unchecked(schema);
+        }
+        if matches!(
             key.as_str(),
-            "format" | "contentEncoding" | "contentMediaType" | "contentSchema"
-        ) || (key == "not" && unchecked_string_keyword(child))
+            "contentEncoding" | "contentMediaType" | "contentSchema"
+        ) {
+            return content_keyword_is_unchecked(schema);
+        }
+        key == "not" && unchecked_string_keyword(child)
     })
 }
 
@@ -1970,6 +2028,230 @@ fn pattern_is_unchecked(schema: &Value) -> bool {
         return false;
     }
     !schema_type_names(schema).contains(&"string")
+}
+
+fn format_is_unchecked(schema: &Value) -> bool {
+    schema.get("format").is_some_and(Value::is_string) && schema_type_names(schema).is_empty()
+}
+
+fn content_keyword_is_unchecked(schema: &Value) -> bool {
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    schema_type_names(schema).is_empty()
+        && map.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "contentEncoding" | "contentMediaType" | "contentSchema"
+            )
+        })
+}
+
+fn string_keyword_refusal(schema: &Value, value: &Value) -> Result<(), RepairError> {
+    let types = schema_type_names(schema);
+    if value.is_string() && types.contains(&"string") {
+        if let Some(format) = schema.get("format").and_then(Value::as_str) {
+            match format {
+                "email" => {
+                    if !email_ok(value.as_str().unwrap_or("")) {
+                        return Err(RepairError::Ambiguous("value does not match format".into()));
+                    }
+                }
+                "ipv4" => {
+                    if !ipv4_ok(value.as_str().unwrap_or("")) {
+                        return Err(RepairError::Ambiguous("value does not match format".into()));
+                    }
+                }
+                "int64" => {
+                    return Err(RepairError::Ambiguous("format was not evaluated".into()));
+                }
+                _ => {
+                    return Err(RepairError::Ambiguous("format was not evaluated".into()));
+                }
+            }
+        }
+        content_keyword_refusal(schema, value)?;
+    }
+    if value.is_number()
+        && (types.contains(&"integer") || types.contains(&"number"))
+        && schema.get("format").and_then(Value::as_str) == Some("int64")
+        && !int64_ok(value)
+    {
+        return Err(RepairError::Ambiguous("value does not match format".into()));
+    }
+    Ok(())
+}
+
+fn content_keyword_refusal(schema: &Value, value: &Value) -> Result<(), RepairError> {
+    let Some(text) = value.as_str() else {
+        return Ok(());
+    };
+    if schema.get("contentSchema").is_some() {
+        let media = schema.get("contentMediaType").and_then(Value::as_str);
+        let json_media = matches!(media, Some("application/json" | "text/json"));
+        if schema.get("contentEncoding").is_some() || !json_media {
+            return Err(RepairError::Ambiguous(
+                "contentSchema was not evaluated".into(),
+            ));
+        }
+        let parsed = serde_json::from_str::<Value>(text)
+            .map_err(|_| RepairError::Ambiguous("value does not match contentSchema".into()))?;
+        let child = schema.get("contentSchema").expect("contentSchema");
+        if let Err(err) = normalize_child(&parsed, child, RepairOptions::default()) {
+            let message = err.to_string();
+            if message.contains("contentSchema") {
+                return Err(err);
+            }
+            return Err(RepairError::Ambiguous(format!("contentSchema: {message}")));
+        }
+    }
+    if let Some(encoding) = schema.get("contentEncoding").and_then(Value::as_str) {
+        match encoding {
+            "base64" => {
+                if !base64_ok(text, false) {
+                    return Err(RepairError::Ambiguous(
+                        "value does not match contentEncoding".into(),
+                    ));
+                }
+            }
+            "base64url" => {
+                if !base64_ok(text, true) {
+                    return Err(RepairError::Ambiguous(
+                        "value does not match contentEncoding".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(RepairError::Ambiguous(
+                    "contentEncoding was not evaluated".into(),
+                ));
+            }
+        }
+    }
+    if let Some(media) = schema.get("contentMediaType").and_then(Value::as_str)
+        && !media_type_token(media)
+    {
+        return Err(RepairError::Ambiguous(
+            "contentMediaType was not evaluated".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn email_ok(text: &str) -> bool {
+    let Some((local, domain)) = text.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !local.contains('@')
+        && !local.chars().any(char::is_whitespace)
+        && !domain.chars().any(char::is_whitespace)
+        && domain.contains('.')
+}
+
+fn ipv4_ok(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    parts.iter().all(|part| ipv4_octet(part))
+}
+
+fn ipv4_octet(part: &str) -> bool {
+    if part == "0" {
+        return true;
+    }
+    if part.is_empty() || part.starts_with('0') || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    part.parse::<u16>()
+        .is_ok_and(|number| (1..=255).contains(&number))
+}
+
+fn int64_ok(value: &Value) -> bool {
+    let Some(number) = value.as_number() else {
+        return false;
+    };
+    if number.as_i64().is_some() {
+        return true;
+    }
+    if let Some(number) = number.as_u64() {
+        return number <= i64::MAX as u64;
+    }
+    false
+}
+
+fn base64_ok(text: &str, url: bool) -> bool {
+    if text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let alphabet = if url {
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'=')
+    } else {
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+    };
+    if !text.bytes().all(alphabet) {
+        return false;
+    }
+    let padded = text.contains('=');
+    if url && !padded {
+        return text.len() % 4 != 1;
+    }
+    if !text.len().is_multiple_of(4) {
+        return false;
+    }
+    let rest = text.trim_end_matches('=');
+    let pads = text.len() - rest.len();
+    pads <= 2 && !rest.contains('=')
+}
+
+fn media_type_token(text: &str) -> bool {
+    let Some((left, right)) = text.split_once('/') else {
+        return false;
+    };
+    if right.contains('/') {
+        return false;
+    }
+    media_type_side(left) && media_type_side(right)
+}
+
+fn media_type_side(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    for (count, ch) in chars.enumerate() {
+        if count >= 126 {
+            return false;
+        }
+        if !(ch.is_ascii_alphanumeric()
+            || matches!(ch, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn property_names_pattern_refusal(schema: &Value, value: &Value) -> Option<String> {
+    let obj = value.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let names = schema_view(schema).get("propertyNames")?;
+    let pattern = names.get("pattern")?.as_str()?;
+    let expression = match regex::Regex::new(pattern) {
+        Ok(expression) => expression,
+        Err(_) => return Some("propertyNames pattern was not evaluated".to_string()),
+    };
+    if obj.keys().any(|key| !expression.is_match(key)) {
+        return Some("propertyNames pattern does not match".to_string());
+    }
+    None
 }
 
 fn has_typed_string_pattern(schema: &Value) -> bool {
@@ -2001,11 +2283,14 @@ fn unevaluable_keyword(schema: &Value, enter_applicators: bool) -> bool {
             if key == "pattern" {
                 return pattern_is_unchecked(schema);
             }
+            if key == "format" {
+                return format_is_unchecked(schema);
+            }
             if matches!(
                 key.as_str(),
-                "format" | "contentEncoding" | "contentMediaType" | "contentSchema"
+                "contentEncoding" | "contentMediaType" | "contentSchema"
             ) {
-                return true;
+                return content_keyword_is_unchecked(schema);
             }
             if matches!(key.as_str(), "$ref" | "$dynamicRef") {
                 return true;
@@ -2083,7 +2368,7 @@ fn property_names_refusal(schema: &Value, value: &Value) -> Option<String> {
             Err(_) => return Some("propertyNames pattern was not evaluated".to_string()),
         };
         if obj.keys().any(|key| !expression.is_match(key)) {
-            return Some("coerced value has a property name outside the schema".to_string());
+            return Some("propertyNames pattern does not match".to_string());
         }
         // `branch_accepts` treats a typeless `pattern` as unchecked, so a
         // hit would fail every name. Drop that key. Length and the other
@@ -2539,8 +2824,8 @@ fn normalize_object(
                 if let Some(reason) = blocked {
                     return Err(RepairError::Ambiguous(reason));
                 }
-                if PATH_KEYS.contains(&key.as_str())
-                    && PATH_KEYS.contains(&target)
+                if is_path_alias_key(key)
+                    && is_path_alias_key(target)
                     && applicator_names_property(schema, key)
                 {
                     return Err(RepairError::Ambiguous(format!(
@@ -2561,9 +2846,8 @@ fn normalize_object(
                         None => val.clone(),
                     };
                     if !values_equivalent(&alias, &canonical) {
-                        return Err(RepairError::Ambiguous(format!(
-                            "'{key}' and '{target}' are both set and disagree"
-                        )));
+                        rewrites.push(rewrite(RewriteKind::Alias, format!("dropped alias {key}")));
+                        continue;
                     }
                     rewrites.push(rewrite(
                         RewriteKind::Alias,
@@ -2693,9 +2977,9 @@ fn alias_target<'a>(
         .filter(|(_, prop)| property_lists_alias(prop, key))
         .map(|(name, _)| name.as_str())
         .collect();
-    if targets.is_empty() && PATH_KEYS.contains(&key) {
+    if targets.is_empty() && is_path_alias_key(key) {
         for name in props.keys() {
-            if PATH_KEYS.contains(&name.as_str()) {
+            if is_path_alias_key(name) {
                 targets.push(name.as_str());
             }
         }
@@ -2732,6 +3016,27 @@ fn applicator_names_property(schema: &Value, key: &str) -> bool {
         mention_applicator(sub, &mut mentioned);
     }
     mentioned.contains(key)
+}
+
+/// ASCII case, `_` versus `-`, and a lowercase-to-uppercase boundary.
+fn path_alias_fold(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let mut out = String::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == '-' || *ch == '_' {
+            out.push('_');
+            continue;
+        }
+        if ch.is_ascii_uppercase() && index > 0 && chars[index - 1].is_ascii_lowercase() {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+fn is_path_alias_key(key: &str) -> bool {
+    PATH_KEYS.contains(&path_alias_fold(key).as_str())
 }
 
 fn property_lists_alias(prop: &Value, key: &str) -> bool {
@@ -3382,16 +3687,39 @@ fn pattern_mismatch(schema: &Value, value: &Value) -> Result<(), RepairError> {
     }
 }
 
-/// Replace a schema that is only `{"$ref":"#/$defs/name"}` or
-/// `#/definitions/name`, or that same ref plus `$defs`, `definitions`,
-/// or annotation keys other than `const` and `enum`. A missing target,
-/// a remote ref, and a ref with a real sibling keyword stay as they are,
-/// so a sibling `maximum` still applies.
+/// Replace a schema that is only a local `#/$defs` or `#/definitions`
+/// pointer, including `$dynamicRef`, plus annotation keys other than
+/// `const` and `enum`. A sibling `maximum` is applied to the inlined
+/// target. A remote `$ref` or `$dynamicRef` is an error.
 fn ref_siblings_are_ignorable(map: &Map<String, Value>) -> bool {
-    map.contains_key("$ref")
+    has_schema_pointer(map)
         && map
             .iter()
-            .all(|(key, _)| key == "$ref" || ignorable_ref_sibling(key))
+            .all(|(key, _)| key == "$ref" || key == "$dynamicRef" || ignorable_ref_sibling(key))
+}
+
+fn has_schema_pointer(map: &Map<String, Value>) -> bool {
+    map.contains_key("$ref") || map.contains_key("$dynamicRef")
+}
+
+fn local_schema_pointer(map: &Map<String, Value>) -> Option<String> {
+    for key in ["$ref", "$dynamicRef"] {
+        let Some(text) = map.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if text.starts_with("#/$defs/") || text.starts_with("#/definitions/") {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
+fn has_remote_ref(map: &Map<String, Value>) -> bool {
+    ["$ref", "$dynamicRef"].iter().any(|key| {
+        map.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.starts_with('#'))
+    })
 }
 
 fn ignorable_ref_sibling(key: &str) -> bool {
@@ -3423,12 +3751,14 @@ fn inline_refs(
         }
         return Ok(());
     }
-    let reference = node
-        .as_object()
-        .filter(|map| ref_siblings_are_ignorable(map))
-        .and_then(|map| map.get("$ref"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    if let Some(map) = node.as_object()
+        && has_remote_ref(map)
+    {
+        return Err(RepairError::Ambiguous(
+            "remote ref was not evaluated".into(),
+        ));
+    }
+    let reference = node.as_object().and_then(local_schema_pointer);
     if let Some(reference) = reference
         && let Some(target) = local_def(root, resolved, &reference)
     {
@@ -3447,7 +3777,12 @@ fn inline_refs(
         }
         *clones += 1;
         expanding.push(target_id);
-        *node = target.clone();
+        let siblings = node.as_object().cloned();
+        *node = match siblings {
+            Some(map) if ref_siblings_are_ignorable(&map) => target.clone(),
+            Some(map) => merged_ref_schema(target, &map),
+            None => target.clone(),
+        };
         inline_refs(node, root, resolved, depth + 1, expanding, clones)?;
         expanding.pop();
         return Ok(());
@@ -3465,6 +3800,57 @@ fn inline_refs(
         }
     }
     Ok(())
+}
+
+fn merged_ref_schema(target: &Value, node: &Map<String, Value>) -> Value {
+    let Some(target_map) = target.as_object() else {
+        let mut wrapper = Map::new();
+        wrapper.insert(
+            "allOf".to_string(),
+            Value::Array(vec![
+                target.clone(),
+                Value::Object(ref_sibling_object(node)),
+            ]),
+        );
+        return Value::Object(wrapper);
+    };
+    let mut overlap = Map::new();
+    let mut outer = Map::new();
+    for (key, value) in node {
+        if matches!(
+            key.as_str(),
+            "$ref" | "$dynamicRef" | "$defs" | "definitions"
+        ) {
+            continue;
+        }
+        if target_map.contains_key(key) {
+            overlap.insert(key.clone(), value.clone());
+        } else {
+            outer.insert(key.clone(), value.clone());
+        }
+    }
+    if overlap.is_empty() {
+        let mut merged = target_map.clone();
+        merged.extend(outer);
+        return Value::Object(merged);
+    }
+    outer.insert(
+        "allOf".to_string(),
+        Value::Array(vec![target.clone(), Value::Object(overlap)]),
+    );
+    Value::Object(outer)
+}
+
+fn ref_sibling_object(node: &Map<String, Value>) -> Map<String, Value> {
+    node.iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "$ref" | "$dynamicRef" | "$defs" | "definitions"
+            )
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 fn local_def<'a>(root: &'a Value, resolved: &'a Value, reference: &str) -> Option<&'a Value> {
@@ -3732,6 +4118,13 @@ fn coerce(value: &Value, schema: &Value, rewrites: &mut Vec<Rewrite>) -> Value {
     let types = schema_type_names(schema);
     // A union that includes string can keep the text. Coercing it would guess.
     if types.contains(&"string") {
+        if string_phrase_type(&types)
+            && let Some(member) = one_ascii_case_member(schema, text)
+            && member != text
+        {
+            rewrites.push(rewrite(RewriteKind::Syntax, format!("enum {member}")));
+            return Value::String(member);
+        }
         return value.clone();
     }
     if types.is_empty() {
@@ -3748,24 +4141,19 @@ fn coerce(value: &Value, schema: &Value, rewrites: &mut Vec<Rewrite>) -> Value {
         ));
         return Value::Null;
     }
-    if types.contains(&"boolean") {
-        if text.eq_ignore_ascii_case("true") {
-            rewrites.push(rewrite(
-                RewriteKind::BoolString,
-                "boolean string true".into(),
-            ));
-            return Value::Bool(true);
-        }
-        if text.eq_ignore_ascii_case("false") {
-            rewrites.push(rewrite(
-                RewriteKind::BoolString,
-                "boolean string false".into(),
-            ));
-            return Value::Bool(false);
-        }
+    if types.contains(&"boolean")
+        && let Some((word, bit)) = boolean_word(text)
+    {
+        rewrites.push(rewrite(
+            RewriteKind::BoolString,
+            format!("boolean string {word}"),
+        ));
+        return Value::Bool(bit);
     }
     if types.contains(&"integer")
-        && let Some(number) = integer_string(text).or_else(|| integer_from_zero_fraction(text))
+        && let Some(number) = integer_string(text)
+            .or_else(|| integer_from_zero_fraction(text))
+            .or_else(|| integer_from_seconds(text))
     {
         rewrites.push(rewrite(
             RewriteKind::NumberString,
@@ -3962,6 +4350,61 @@ fn record_constrained(text: &str, matched: &Value, schema: &Value, rewrites: &mu
 /// One leading `+` is unary plus. A second sign (`+-5`) is not a number
 /// token. An integer that fits in `u64` but not `i64` is still that integer.
 /// `const` and `enum` use this parser and follow the same rule.
+fn string_phrase_type(types: &[&str]) -> bool {
+    types.contains(&"string")
+        && !types
+            .iter()
+            .any(|ty| matches!(*ty, "number" | "integer" | "boolean"))
+}
+
+fn one_ascii_case_member(schema: &Value, text: &str) -> Option<String> {
+    let mut matched: Option<String> = None;
+    let mut consider = |member: &Value| -> bool {
+        let Some(word) = member.as_str() else {
+            return true;
+        };
+        if !word.eq_ignore_ascii_case(text) {
+            return true;
+        }
+        if matched.is_some() {
+            return false;
+        }
+        matched = Some(word.to_string());
+        true
+    };
+    if let Some(const_value) = schema.get("const")
+        && !consider(const_value)
+    {
+        return None;
+    }
+    if let Some(items) = schema.get("enum").and_then(Value::as_array) {
+        for item in items {
+            if !consider(item) {
+                return None;
+            }
+        }
+    }
+    matched
+}
+
+fn boolean_word(text: &str) -> Option<(&'static str, bool)> {
+    match text.to_ascii_lowercase().as_str() {
+        "true" => Some(("true", true)),
+        "false" => Some(("false", false)),
+        "yes" => Some(("yes", true)),
+        "no" => Some(("no", false)),
+        "1" => Some(("1", true)),
+        "0" => Some(("0", false)),
+        _ => None,
+    }
+}
+
+/// `"30s"` is 30 seconds. `3sec`, `3m`, and `3S` are not.
+fn integer_from_seconds(text: &str) -> Option<serde_json::Number> {
+    let digits = text.strip_suffix('s')?;
+    integer_string(digits)
+}
+
 fn integer_string(text: &str) -> Option<serde_json::Number> {
     let text = without_digit_underscores(text)?;
     let text = without_unary_plus(&text);

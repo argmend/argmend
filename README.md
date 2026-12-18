@@ -119,9 +119,11 @@ fn main() {
 
 `{"n": "5"}` with an integer property `n` becomes `{"n": 5}`. The rewrite kind is `NumberString`, the note is `integer string 5`, and the pointer is `/n`.
 
+A string enum folds ASCII case when exactly one member matches, and two members that differ only by case stay unchanged. `yes` and `1` become true, and `no` and `0` become false, when the schema type is boolean and does not also allow string. A trailing `s` on an integer token is seconds, so `3s` and `"30s"` become those integers when the schema type is integer and does not also allow string.
+
 ## Path names and aliases
 
-These names rename to the one matching path property in the schema: `path`, `file`, `file_path`, `filepath`, and `path_name`.
+These names rename to the one matching path property in the schema: `path`, `file`, `file_path`, `filepath`, `path_name`, and `filename`. Those names match in any ASCII case, so `filePath` renames to the one path property. `filename`, `pathName`, and `file-path` rename to the one path property, same as `filepath`.
 
 `{"file": "a.rs"}` against a `path` string property becomes `{"path": "a.rs"}`. The rewrite kind is `Alias`, and the note is `renamed file to path`.
 
@@ -131,7 +133,7 @@ That rename is refused, and the result is ambiguous, when:
 - a key that matches one `patternProperties` pattern uses that schema. A key that matches none is an ordinary unknown key. The result stays ambiguous when the pattern does not compile, or when the key is also a path alias. An alias key that matches a direct pattern stays ambiguous even when both schemas are `type: string`
 - the key matches more than one property
 
-`x-aliases` adds names for one property. A `content` property with `"x-aliases": ["text"]` turns `{"text": "hi"}` into `{"content": "hi"}`. The note is `renamed text to content`. The same three refusals apply. The alias and the real key with different values are also ambiguous.
+`x-aliases` adds names for one property. A `content` property with `"x-aliases": ["text"]` turns `{"text": "hi"}` into `{"content": "hi"}`. The note is `renamed text to content`. The same three refusals apply. The canonical key wins, and the alias is dropped.
 
 An unquoted `\\?\`, `\\.\`, `//server/`, or `//?/` path is quoted as one string, and `//` without a later slash is still a comment.
 
@@ -167,9 +169,9 @@ fn main() {
 
 `Ok` from `repair_args` means Argmend produced JSON. It does not mean the schema accepts that JSON. Validate the value before you run the tool.
 
-A pure local `#/$defs` or `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`, are not. A typed string `pattern` on that schema object is an error when the text does not match. `propertyNames.pattern` is checked when a value is rewritten. A rewritten name that misses it is an error. An unchanged value keeps a name that misses the pattern. `propertyNames.format` stays `propertyNames format was not evaluated`. `format` and the content keywords are not evaluated.
+A pure local `#/$defs` or `#/definitions` ref is resolved. A local `$dynamicRef` uses the same `#/$defs` and `#/definitions` rule. A remote `$ref` or `$dynamicRef` is an error and is not fetched. A typed string `pattern` on that schema object is an error when the text does not match. `propertyNames.pattern` is checked whether or not the value was rewritten. `propertyNames.format` stays `propertyNames format was not evaluated`. `format` and the content keywords are checked when the schema type includes `string`, and `int64` is checked on an integer. A value that fails them is an error. A format that this crate does not know stays `format was not evaluated`.
 
-A `format` or content-keyword failure stays in place when nothing else was rewritten. A `pattern` mismatch does not.
+A `pattern` mismatch does not stay in place.
 
 ## Contributing
 

@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::{RepairError, RepairOptions, RepairOutcome, Rewrite};
+use crate::{RepairError, RepairOptions, RepairOutcome, Rewrite, RewriteKind};
 
 pub(crate) fn unwrap_fence(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -53,10 +53,10 @@ pub(crate) fn without_trailing_prose(text: &str) -> Option<String> {
         return None;
     }
     // `[TODO] fix it` becomes `["TODO"] fix it` after bare-word quoting.
-    // Those words are the text, not a sentence after a JSON value.
+    // A one-element string drops that tail only when the string contains `.`.
     if let Value::Array(items) = &value
         && items.len() == 1
-        && items[0].is_string()
+        && items[0].as_str().is_some_and(|text| !text.contains('.'))
     {
         return None;
     }
@@ -68,7 +68,8 @@ pub(crate) fn without_trailing_prose(text: &str) -> Option<String> {
     Some(text[..offset].trim_end().to_string())
 }
 
-/// `tail` is a sentence, not another JSON value.
+/// `tail` is a sentence, a colon label, one path, or a one-dot filename.
+/// A second JSON value, a hostname, and a single-quoted string stay.
 fn suffix_is_only_prose(tail: &str) -> bool {
     let rest = tail.trim();
     if rest.is_empty()
@@ -77,37 +78,147 @@ fn suffix_is_only_prose(tail: &str) -> bool {
         || rest.contains('}')
         || rest.contains(']')
         || rest.contains('`')
-        || rest.contains(':')
     {
         return false;
     }
-    let Some(first) = rest.chars().next() else {
+    prose_tokens(rest)
+}
+
+fn prose_tokens(rest: &str) -> bool {
+    tokens_from(rest, false)
+}
+
+fn tokens_from(mut rest: &str, mut after_label: bool) -> bool {
+    loop {
+        rest = rest.trim_start();
+        let Some(first) = rest.chars().next() else {
+            return false;
+        };
+        if first.is_ascii_digit()
+            || matches!(first, '\'' | '-' | '+' | ';' | ',' | ':' | '/' | '}' | ']')
+        {
+            return false;
+        }
+        if first == '"' {
+            if let Some(after) = quoted_label_remainder(rest) {
+                rest = after;
+                after_label = true;
+                continue;
+            }
+            // `C:\src\a.rs` is quoted as `"C":"\\src\\a.rs"` before this check.
+            if after_label && let Some(after) = path_string_remainder(rest) {
+                if after.trim().is_empty() {
+                    return true;
+                }
+                rest = after;
+                after_label = false;
+                continue;
+            }
+            return false;
+        }
+        if let Some(after) = bare_label_remainder(rest) {
+            rest = after;
+            after_label = true;
+            continue;
+        }
+        let (token, after) = split_token(rest);
+        if is_path_token(token) || is_one_dot_filename(token) {
+            if after.trim().is_empty() {
+                return true;
+            }
+            rest = after;
+            after_label = false;
+            continue;
+        }
+        if rest.contains(':') {
+            return false;
+        }
+        return sentence_word(rest);
+    }
+}
+
+/// A JSON string whose text is a path. The slice after that string is returned.
+fn path_string_remainder(rest: &str) -> Option<&str> {
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
+    let text = value.as_str()?;
+    if !is_path_token(text) && !text.contains('\\') && !text.contains('/') {
+        return None;
+    }
+    rest.get(stream.byte_offset()..)
+}
+
+/// `"word":` with the colon immediately after that one quoted token.
+fn quoted_label_remainder(rest: &str) -> Option<&str> {
+    let body = rest.strip_prefix('"')?;
+    let end = body.find('"')?;
+    let word = &body[..end];
+    if word.is_empty() || word.contains(':') || word.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let after = body[end + 1..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    if after.is_empty() { None } else { Some(after) }
+}
+
+/// `word:` with the colon immediately after that one bare token.
+fn bare_label_remainder(rest: &str) -> Option<&str> {
+    let end = rest
+        .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .unwrap_or(rest.len());
+    if end == 0 || json_literal(&rest[..end]) {
+        return None;
+    }
+    let after = rest[end..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    if after.is_empty() { None } else { Some(after) }
+}
+
+fn split_token(rest: &str) -> (&str, &str) {
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (&rest[..end], &rest[end..])
+}
+
+fn is_path_token(token: &str) -> bool {
+    token.starts_with("./")
+        || token.starts_with(".\\")
+        || token.starts_with("../")
+        || token.starts_with("..\\")
+        || token.starts_with('\\')
+        || drive_token(token)
+}
+
+fn drive_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(letter) = chars.next() else {
         return false;
     };
-    if first.is_ascii_digit()
-        || matches!(
-            first,
-            '"' | '\'' | '-' | '+' | ';' | ',' | ':' | '/' | '}' | ']'
-        )
-    {
+    letter.is_ascii_alphabetic()
+        && chars.next() == Some(':')
+        && matches!(chars.next(), Some('\\') | Some('/'))
+}
+
+/// `file.txt` has one dot and no slash. `www.example.com` has two dots.
+fn is_one_dot_filename(token: &str) -> bool {
+    let Some((left, right)) = token.split_once('.') else {
         return false;
-    }
-    // `./notes.txt` and `..\a.txt` are file names. `... done` is still a sentence.
-    if rest.starts_with("./")
-        || rest.starts_with(".\\")
-        || rest.starts_with("../")
-        || rest.starts_with("..\\")
-    {
-        return false;
-    }
-    // `\notes.txt` and `\\server\share` are paths. A sentence does not start with `\`.
-    if rest.starts_with('\\') {
-        return false;
-    }
+    };
+    !left.is_empty()
+        && !right.is_empty()
+        && !right.contains('.')
+        && left
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && right
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn sentence_word(rest: &str) -> bool {
     let word_end = rest
         .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
         .unwrap_or(rest.len());
-    // `www.example.com` and `file.txt` are not a sentence. `Done.` still is.
+    // `www.example.com` is not a sentence. `Done.` and `... done` still are.
     if rest.as_bytes().get(word_end) == Some(&b'.')
         && rest[word_end + 1..]
             .chars()
@@ -116,8 +227,11 @@ fn suffix_is_only_prose(tail: &str) -> bool {
     {
         return false;
     }
-    let word = &rest[..word_end];
-    !matches!(
+    !json_literal(&rest[..word_end])
+}
+
+fn json_literal(word: &str) -> bool {
+    matches!(
         word,
         "true" | "false" | "null" | "True" | "False" | "None" | "undefined" | "NaN" | "Infinity"
     )
@@ -395,27 +509,41 @@ pub(crate) fn xml_parameters(
         }
         found = true;
         let after = &rest[start + "<parameter".len()..];
-        let (name, after_name) = parameter_name(after)?;
-        let Some(content_end) = after_name.find("</parameter>") else {
-            return Err(RepairError::Unfixable(
-                "xml parameter tag is not closed".into(),
-            ));
-        };
-        let content = trim_parameter_body(&after_name[..content_end]);
+        let (name, after_name, self_closing) = parameter_name(after)?;
+        let content_owned;
+        if self_closing {
+            content_owned = String::new();
+            rest = after_name;
+        } else {
+            let Some(content_end) = after_name.find("</parameter>") else {
+                return Err(RepairError::Unfixable(
+                    "xml parameter tag is not closed".into(),
+                ));
+            };
+            content_owned = trim_parameter_body(&after_name[..content_end]).to_string();
+            rest = &after_name[content_end + "</parameter>".len()..];
+        }
         if object.contains_key(&name) {
             return Err(RepairError::Ambiguous(format!(
                 "xml parameter '{name}' is repeated"
             )));
         }
-        let (value, more) = parameter_value(content, options)?;
+        let (value, more) = parameter_value(&content_owned, options)?;
         rewrites.extend(more);
         object.insert(name, value);
-        rest = &after_name[content_end + "</parameter>".len()..];
     }
     if !rest.trim().is_empty() {
-        return Err(RepairError::Unfixable(
-            "trailing text after xml parameters".into(),
-        ));
+        if suffix_is_only_prose(rest) {
+            rewrites.push(Rewrite {
+                kind: RewriteKind::Syntax,
+                detail: "removed trailing prose".to_string(),
+                pointer: None,
+            });
+        } else {
+            return Err(RepairError::Unfixable(
+                "trailing text after xml parameters".into(),
+            ));
+        }
     }
     if !found || object.is_empty() {
         return Err(RepairError::Unfixable(
@@ -444,31 +572,6 @@ fn closing_quote_index(body: &str, quote: char) -> Option<usize> {
     } else {
         body.find(quote)
     }
-}
-
-/// Drop one pair of quotes around a `<parameter=...>` name.
-/// After the closer, only whitespace may remain. An empty name is refused.
-fn unquote_shorthand_name(raw_name: &str) -> Result<String, RepairError> {
-    let Some(quote) = raw_name
-        .chars()
-        .next()
-        .filter(|ch| *ch == '"' || *ch == '\'')
-    else {
-        return Ok(raw_name.to_string());
-    };
-    let body = &raw_name[quote.len_utf8()..];
-    let end = closing_quote_index(body, quote)
-        .ok_or_else(|| RepairError::Unfixable("xml parameter name quote is not closed".into()))?;
-    let name = &body[..end];
-    if name.is_empty() {
-        return Err(RepairError::Unfixable("xml parameter name is empty".into()));
-    }
-    if !body[end + quote.len_utf8()..].trim().is_empty() {
-        return Err(RepairError::Unfixable(
-            "xml parameter name has trailing text".into(),
-        ));
-    }
-    Ok(name.to_string())
 }
 
 /// Byte index of the tag `>` after a `name=` value.
@@ -506,38 +609,121 @@ fn tag_closer_after_name(after_name: &str) -> Result<usize, RepairError> {
     ))
 }
 
-fn parameter_name(after: &str) -> Result<(String, &str), RepairError> {
+fn parameter_name(after: &str) -> Result<(String, &str, bool), RepairError> {
     let after = after.trim_start();
     if let Some(rest) = after.strip_prefix('=') {
         let rest = rest.trim_start();
-        let end = rest
-            .find('>')
-            .ok_or_else(|| RepairError::Unfixable("xml parameter name is not closed".into()))?;
-        let raw_name = rest[..end].trim();
-        if raw_name.is_empty() {
-            return Err(RepairError::Unfixable("xml parameter name is empty".into()));
-        }
-        let name = unquote_shorthand_name(raw_name)?;
-        return Ok((name, &rest[end + 1..]));
+        let end = tag_closer_after_name(rest)?;
+        let name = read_tag_interior(&rest[..end])?;
+        let self_closing = rest[..end].trim_end().ends_with('/');
+        return Ok((name, &rest[end + 1..], self_closing));
     }
     let Some(rest) = after.strip_prefix("name=") else {
         return Err(RepairError::Unfixable("xml parameter has no name".into()));
     };
-    let quote = rest
-        .chars()
-        .next()
-        .filter(|ch| *ch == '"' || *ch == '\'')
-        .ok_or_else(|| RepairError::Unfixable("xml parameter name is not quoted".into()))?;
-    let rest = &rest[1..];
-    let end = closing_quote_index(rest, quote)
-        .ok_or_else(|| RepairError::Unfixable("xml parameter name quote is not closed".into()))?;
-    let name = &rest[..end];
-    if name.is_empty() {
-        return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        let quote = rest.chars().next().expect("quote");
+        let body = &rest[quote.len_utf8()..];
+        let end = closing_quote_index(body, quote).ok_or_else(|| {
+            RepairError::Unfixable("xml parameter name quote is not closed".into())
+        })?;
+        let name = &body[..end];
+        if name.is_empty() {
+            return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+        }
+        let after_name = &body[end + quote.len_utf8()..];
+        let gt = tag_closer_after_name(after_name)?;
+        let self_closing = after_name[..gt].trim_end().ends_with('/');
+        skip_quoted_attributes(after_name[..gt].trim_end().trim_end_matches('/').trim())?;
+        return Ok((name.to_string(), &after_name[gt + 1..], self_closing));
     }
-    let after_name = &rest[end + 1..];
+    let name_end = rest
+        .find(|ch: char| ch.is_whitespace() || ch == '/' || ch == '>')
+        .unwrap_or(rest.len());
+    let name = &rest[..name_end];
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Err(RepairError::Unfixable(
+            "xml parameter name is not quoted".into(),
+        ));
+    }
+    let after_name = &rest[name_end..];
     let gt = tag_closer_after_name(after_name)?;
-    Ok((name.to_string(), &after_name[gt + 1..]))
+    let self_closing = after_name[..gt].trim_end().ends_with('/');
+    skip_quoted_attributes(after_name[..gt].trim_end().trim_end_matches('/').trim())?;
+    Ok((name.to_string(), &after_name[gt + 1..], self_closing))
+}
+
+/// Name plus quoted attributes inside one tag, before the `>`.
+/// A trailing `/` is the self-closing mark, not part of the name.
+fn read_tag_interior(inside: &str) -> Result<String, RepairError> {
+    let inside = inside.trim();
+    let body = inside.trim_end().trim_end_matches('/').trim_end();
+    let (name, rest) = if body.starts_with('"') || body.starts_with('\'') {
+        let quote = body.chars().next().expect("quote");
+        let quoted = &body[quote.len_utf8()..];
+        let end = closing_quote_index(quoted, quote).ok_or_else(|| {
+            RepairError::Unfixable("xml parameter name quote is not closed".into())
+        })?;
+        let name = &quoted[..end];
+        if name.is_empty() {
+            return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+        }
+        (
+            name.to_string(),
+            quoted[end + quote.len_utf8()..].trim_start(),
+        )
+    } else {
+        let end = body.find(char::is_whitespace).unwrap_or(body.len());
+        let name = &body[..end];
+        if name.is_empty() {
+            return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+        }
+        (name.to_string(), body[end..].trim_start())
+    };
+    skip_quoted_attributes(rest)?;
+    Ok(name)
+}
+
+fn skip_quoted_attributes(mut rest: &str) -> Result<(), RepairError> {
+    rest = rest.trim_start();
+    while !rest.is_empty() {
+        let name_end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            return Err(RepairError::Unfixable(
+                "xml parameter name has trailing text".into(),
+            ));
+        }
+        let after_name = rest[name_end..].trim_start();
+        let Some(after_eq) = after_name.strip_prefix('=') else {
+            return Err(RepairError::Unfixable(
+                "xml parameter name has trailing text".into(),
+            ));
+        };
+        let after_eq = after_eq.trim_start();
+        let Some(quote) = after_eq
+            .chars()
+            .next()
+            .filter(|ch| *ch == '"' || *ch == '\'')
+        else {
+            return Err(RepairError::Unfixable(
+                "xml parameter name has trailing text".into(),
+            ));
+        };
+        let body = &after_eq[quote.len_utf8()..];
+        let Some(end) = closing_quote_index(body, quote) else {
+            return Err(RepairError::Unfixable(
+                "xml parameter tag is not closed".into(),
+            ));
+        };
+        rest = body[end + quote.len_utf8()..].trim_start();
+    }
+    Ok(())
 }
 
 /// Drop the newline a tag usually puts around its body. A single line

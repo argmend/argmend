@@ -199,14 +199,24 @@ pub enum RepairError {
 /// Syntax repair only. Empty input and garbage stay [`RepairOutcome::Unfixable`].
 ///
 /// A repeated XML parameter name is [`RepairOutcome::Ambiguous`].
+/// A later attribute on `<parameter="name">` is not part of the name, and a
+/// `>` inside its quotes does not end the tag. `name=path` with no quotes is
+/// the name `path`. A sentence after a finished parameter list is removed,
+/// same as a sentence after one object. `<parameter name="path"/>` is an
+/// empty string.
 /// An unescaped quote inside a string is Ambiguous too.
 /// A Windows path keeps its backslashes, including one inside a sentence.
+/// A final `\` in a string that is not a path is that character, and the
+/// quote after it still closes the string.
+/// A `\n`, `\t`, `\r`, `\b`, or `\f` before that path, or after it when
+/// the following word has no `.`, `\`, or `/`, stays that escape.
 /// A relative path keeps them too, including `src\notes.txt`, `.\notes.txt`,
 /// `..\temp\a.txt`, and `\notes.txt`.
 /// Non-ASCII whitespace inside an unquoted path stays in the path.
 /// U+3000 does not become U+0020.
 /// A JSON escape after a one-letter label, such as `Q:\n` or `Q:\n\n`, stays that escape when the token has no later `.`, `\`, or `/`.
-/// An unquoted drive path is one string. A `{...}` inside that path
+/// An unquoted drive path is one string. A drive path or a `scheme://`
+/// URL after a word stays in that value. A `{...}` inside that path
 /// stays there. The `}` that closes the surrounding object is not that closer
 /// when the `{` in the path has no closer of its own.
 /// A missing comma between two of those paths is inserted.
@@ -216,6 +226,7 @@ pub enum RepairError {
 /// quoted UNC path, so a later `\n`, `\t`, `\b`, `\f`, `\r`, or `\u`
 /// stays text. A caret immediately after a root `\n`, `\t`, `\b`, `\f`, or
 /// `\r` stays in the file name too. `Q:\nWhat` stays a newline.
+/// `\n` inside `"""` is a newline.
 /// `<`, `>`, a backtick, `|`, an en dash, an em dash, a middle dot, an
 /// ellipsis, a euro sign, a yen sign, and an ideographic space stay in a
 /// drive or UNC path, so a later `\n` stays text. A UNC path keeps both
@@ -224,14 +235,18 @@ pub enum RepairError {
 /// `//` or `/*` after a port or a path digit stays in that path.
 /// `{n: 12 // note}` is still a comment. `//` and `/*` inside a
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
-/// unquoted path stay. A bare `0x10` still becomes 16.
+/// unquoted path stay. A bare `0x10` still becomes 16. A string property
+/// keeps `0x10` as text, and an integer property still becomes 16.
 /// A sentence after one object or array is removed, as in `{"a": 1}`
-/// followed by `Done.`. A one-element array of a string keeps that tail,
-/// so `[TODO] fix it` stays unfixable. A dotted name such as `file.txt`
-/// or `www.example.com` is not that sentence. A word with no dot, such as
-/// `Makefile`, is still removed. A UNC path, a root path such as
-/// `\notes.txt`, a relative path such as `./notes.txt`, and a
-/// single-quoted string are not that sentence.
+/// followed by `Done.`. A label with a colon after a finished object is
+/// removed. One trailing path after a finished object is removed, including
+/// a relative path, a root path, a UNC path, a drive path, and a filename
+/// with one dot. `www.example.com` is not that path. A trailing filename
+/// that equals a string already in the object is removed, which is the same
+/// result as any other one-dot filename. A JSON array of one string, written
+/// with brackets, drops a following sentence when that string contains a dot.
+/// `[TODO] fix it` stays unfixable. A single-quoted string is not that
+/// sentence. A word with no dot, such as `Makefile`, is still removed.
 /// The same sentence before the value, as in
 /// `Here is the call: {"a": 1}`, stays unfixable. A markdown fence that
 /// starts the input is unwrapped when the only text after it is empty,
@@ -283,76 +298,61 @@ pub struct ArgumentPreview {
 /// `[1, 2, 3]` with `complete: false`. That partial value must not be
 /// passed to a tool. An unclosed string has no value and does not panic.
 /// A complete string keeps a Windows separator that [`repair_json`] would keep.
+/// A number that is the last character is included in that partial value.
+/// [`repair_json`] still returns [`RepairOutcome::Unfixable`] for that text.
 /// JSON whitespace still counts as complete. A no-break space around
 /// the value does not. Two different values for one key leave the
 /// preview value absent, including when the object is still truncated
 /// or trailing prose follows it. That preview is not complete.
 pub fn preview_args(raw: &str) -> ArgumentPreview {
-    if let Ok(value) = serde_json::from_str::<Value>(raw) {
-        if matches!(
-            syntax::duplicate_key_notes(raw),
-            Err(RepairError::Ambiguous(_))
-        ) {
-            return ArgumentPreview {
-                value: None,
-                complete: false,
-            };
-        }
-        let passed = syntax::pass_string_backslashes(raw);
-        if passed.text != raw
-            && let Ok(fixed) = serde_json::from_str::<Value>(&passed.text)
-        {
-            return ArgumentPreview {
-                value: Some(fixed),
-                complete: true,
-            };
-        }
-        return ArgumentPreview {
-            value: Some(value),
-            complete: true,
-        };
+    let passed = syntax::pass_string_backslashes(raw);
+    if let Some(preview) = parsed_preview(&passed.text, true) {
+        return preview;
     }
     // `trim` also drops U+00A0. That text is not JSON yet.
-    if let Ok(value) = serde_json::from_str::<Value>(raw.trim()) {
-        if matches!(
-            syntax::duplicate_key_notes(raw.trim()),
-            Err(RepairError::Ambiguous(_))
-        ) {
-            return ArgumentPreview {
-                value: None,
-                complete: false,
-            };
-        }
-        return ArgumentPreview {
-            value: Some(value),
-            complete: false,
-        };
+    let trimmed = passed.text.trim();
+    if trimmed != passed.text
+        && let Some(preview) = parsed_preview(trimmed, false)
+    {
+        return preview;
     }
-    let padded = format!("{}\n", raw.trim_end());
+    let padded = format!("{}\n", passed.text.trim_end());
     if let Some(closed) = salvage::close_truncated(&padded) {
         let text = closed.text.trim();
-        if let Ok(value) = serde_json::from_str::<Value>(text) {
-            // Closing the stack can make duplicate keys look like JSON.
-            // serde_json keeps the last one. Disagreeing values stay absent.
-            if matches!(
-                syntax::duplicate_key_notes(text),
-                Err(RepairError::Ambiguous(_))
-            ) {
-                return ArgumentPreview {
-                    value: None,
-                    complete: false,
-                };
-            }
-            return ArgumentPreview {
-                value: Some(value),
-                complete: false,
-            };
+        if let Some(preview) = parsed_preview(text, false) {
+            return preview;
+        }
+        if let Ok(staged) = syntax::apply_stages(&closed.text, true)
+            && let Some(preview) = parsed_preview(&staged.text, false)
+        {
+            return preview;
         }
     }
     ArgumentPreview {
         value: None,
         complete: false,
     }
+}
+
+fn parsed_preview(text: &str, complete: bool) -> Option<ArgumentPreview> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return None;
+    };
+    // Closing the stack can make duplicate keys look like JSON.
+    // serde_json keeps the last one. Disagreeing values stay absent.
+    if matches!(
+        syntax::duplicate_key_notes(text),
+        Err(RepairError::Ambiguous(_))
+    ) {
+        return Some(ArgumentPreview {
+            value: None,
+            complete: false,
+        });
+    }
+    Some(ArgumentPreview {
+        value: Some(value),
+        complete,
+    })
 }
 
 fn salvage_value(raw: &str, options: RepairOptions) -> Result<(Value, Vec<Rewrite>), RepairError> {
@@ -571,10 +571,17 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// Parse `raw`, then apply [`normalize`] when a schema is present.
 ///
 /// `Ok` means this crate produced JSON. It does not mean the schema accepts
-/// that JSON. A value that already fails `required` or `format`, or an
-/// unresolved `$ref`, stays in place when nothing was rewritten. A `pattern`
-/// mismatch is an error, and `format` is still not evaluated. The host still
+/// that JSON. A value that already fails `required`, or an
+/// unresolved `$ref`, stays in place when nothing was rewritten. `format`
+/// and the content keywords are checked when the schema type includes
+/// `string`, and `int64` is checked on an integer. A format this crate does
+/// not know stays `format was not evaluated`. A `pattern`
+/// mismatch is an error. The host still
 /// validates before it runs a tool.
+///
+/// When the schema property is type string, and not also a number, integer,
+/// or boolean, the rest of the value up to the next key is that string,
+/// including quotes and `&&`.
 ///
 /// A string property named `path`, `file`, `file_path`, `filepath`, or
 /// `path_name` keeps a Windows separator. Another string property keeps a
@@ -586,12 +593,14 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// error. A string is not parsed again when the schema asks for an object or
 /// an array, unless [`RepairOptions::embedded_json`] is set. That parse runs
 /// once. A string that is not JSON stays a string. A local `#/$defs` or
-/// `#/definitions` ref is resolved. A ref already being expanded stays
-/// `$ref`, so a cycle is not copied. Copying more than 32 local ref
-/// targets is an error. Any other ref is not. An unresolved
-/// `$ref` does not block a sibling keyword this crate can check. A checkable
-/// sibling, such as `maximum`, still applies. A closed object does not drop
-/// a key an unresolved `$ref` or `$dynamicRef` might name.
+/// `#/definitions` ref is resolved, including a `$dynamicRef` with that
+/// pointer. A ref already being expanded stays `$ref`, so a cycle is not
+/// copied. Copying more than 32 local ref targets is an error. A checkable
+/// sibling, such as `maximum`, is applied to the inlined target. A remote
+/// `$ref` or `$dynamicRef` is an error (`remote ref was not evaluated`)
+/// and is not fetched. An unresolved local ref does not block a sibling
+/// keyword this crate can check. A closed object does not drop a key an
+/// unresolved `$ref` or `$dynamicRef` might name.
 ///
 /// Blank input is `{}`, `[]`, or null, matching the schema type.
 ///
@@ -646,7 +655,11 @@ pub fn repair_args(request: &RepairRequest<'_>) -> Result<Repaired, RepairError>
         return Ok(repaired);
     }
 
-    let (value, mut rewrites) = match salvage_value(request.raw, request.options) {
+    let prepared = request
+        .schema
+        .map(|schema| syntax::prepare_typed_values(request.raw, schema));
+    let raw = prepared.as_deref().unwrap_or(request.raw);
+    let (value, mut rewrites) = match salvage_value(raw, request.options) {
         Ok(parsed) => parsed,
         Err(err) => return Err(named(request.tool_name, err)),
     };
@@ -798,6 +811,18 @@ mod tests {
         let nbsp = preview_args("\u{00a0}{\"a\":1}");
         assert!(!nbsp.complete, "{nbsp:?}");
         assert_eq!(nbsp.value, Some(json!({"a": 1})));
+
+        let cut = "{path: \"a.rs\", line: 12";
+        assert!(matches!(repair_json(cut), RepairOutcome::Unfixable(_)));
+        let partial = preview_args(cut);
+        assert!(!partial.complete, "{partial:?}");
+        assert_eq!(partial.value, Some(json!({"path": "a.rs", "line": 12})));
+
+        let spaced = "{path: \"a.rs\", line: 12 ";
+        assert!(matches!(
+            repair_json(spaced),
+            RepairOutcome::Repaired { .. } | RepairOutcome::Valid(_)
+        ));
     }
 
     #[test]
@@ -868,10 +893,18 @@ mod tests {
             repair_json("{\"a\":1} b: 2"),
             RepairOutcome::Unfixable(_)
         ));
-        assert!(matches!(
-            repair_json("{\"a\":1}\nNote: done"),
-            RepairOutcome::Unfixable(_)
-        ));
+        match repair_json("{\"a\":1}\nNote: done") {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value["a"], 1);
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail == "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("a colon label is prose -> {other:?}"),
+        }
         assert!(matches!(
             repair_json("{\"a\":1} true"),
             RepairOutcome::Unfixable(_)
@@ -1170,6 +1203,57 @@ mod tests {
             }
             other => panic!("expected both repaired, got {other:?}"),
         }
+        match repair_json(r#"<parameter name=path>src</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "src", "{value}");
+            }
+            other => panic!("unquoted name -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sentence_after_xml_parameters_is_prose() {
+        match repair_json(r#"<parameter name="path">src</parameter> thanks"#) {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value["path"], "src", "{value}");
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail == "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("sentence after parameters -> {other:?}"),
+        }
+        match repair_json(
+            r#"<parameter name="a">1</parameter> and <parameter name="b">2</parameter>"#,
+        ) {
+            RepairOutcome::Unfixable(reason) => {
+                assert!(
+                    reason.contains("trailing text after xml parameters"),
+                    "{reason}"
+                );
+            }
+            other => panic!("text between tags -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_self_closing_parameter_is_an_empty_string() {
+        for raw in [r#"<parameter name="path"/>"#, r#"<parameter="path"/>"#] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } => {
+                    assert_eq!(value["path"], "", "{raw} -> {value}");
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+        match repair_json(r#"<parameter name="path">src"#) {
+            RepairOutcome::Unfixable(reason) => {
+                assert!(reason.contains("not closed"), "{reason}");
+            }
+            other => panic!("missing closer -> {other:?}"),
+        }
     }
 
     #[test]
@@ -1192,13 +1276,17 @@ mod tests {
             }
             other => panic!("greater-than in the body -> {other:?}"),
         }
-        assert!(
-            matches!(
-                repair_json(r#"<parameter="path" note="a>b">hello</parameter>"#),
-                RepairOutcome::Unfixable(_)
-            ),
-            "shorthand trailing text stays unfixable"
-        );
+        for raw in [
+            r#"<parameter="path" note="ab">hello</parameter>"#,
+            r#"<parameter="path" note="a>b">hello</parameter>"#,
+        ] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } => {
+                    assert_eq!(value["path"], "hello", "{raw} -> {value}");
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
         match repair_json("<parameter name='path' note='a>b'>hello</parameter>") {
             RepairOutcome::Repaired { value, .. } => {
                 assert_eq!(value["path"], "hello", "{value}");
@@ -1533,7 +1621,8 @@ mod tests {
 
     #[test]
     fn trailing_text_after_xml_parameters_is_unfixable() {
-        let raw = r#"<parameter name="file">a.rs</parameter> leftover"#;
+        // A one-word sentence is prose. A hostname is not.
+        let raw = r#"<parameter name="file">a.rs</parameter> www.example.com"#;
         assert!(matches!(repair_json(raw), RepairOutcome::Unfixable(_)));
         let between = r#"<parameter name="a">1</parameter> junk <parameter name="b">2</parameter>"#;
         assert!(matches!(repair_json(between), RepairOutcome::Unfixable(_)));
@@ -2234,9 +2323,16 @@ mod tests {
                 "content": {"type": "string", "x-aliases": ["text"]}
             }
         });
-        let err =
-            normalize(&json!({"content": "a", "text": "b"}), &disagree).expect_err("disagree");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err}");
+        let repaired = normalize(&json!({"content": "a", "text": "b"}), &disagree).expect("drop");
+        assert_eq!(repaired.value["content"], "a");
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "dropped alias text"),
+            "{:?}",
+            repaired.rewrites
+        );
         let repaired = normalize(&json!({"content": "a", "text": "a"}), &disagree).expect("same");
         assert_eq!(repaired.value, json!({"content": "a"}));
         assert!(
@@ -2282,8 +2378,16 @@ mod tests {
                 repaired.rewrites
             );
         }
-        let err = normalize(&json!({"content": "1", "text": "2"}), &schema).expect_err("differ");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err}");
+        let repaired = normalize(&json!({"content": "1", "text": "2"}), &schema).expect("differ");
+        assert_eq!(repaired.value["content"], 1);
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "dropped alias text"),
+            "{:?}",
+            repaired.rewrites
+        );
 
         let repaired = normalize(&json!({"text": "1"}), &schema).expect("alias");
         assert_eq!(repaired.value, json!({"content": 1}));
@@ -3891,6 +3995,142 @@ mod tests {
     }
 
     #[test]
+    fn a_final_backslash_in_a_string_is_a_character() {
+        match repair_json(r#"{"k":"ends with \"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["k"], "ends with \\");
+            }
+            other => panic!("final backslash -> {other:?}"),
+        }
+        match repair_json(r#"{"path":"C:\temp\"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["path"], "C:\\temp\\");
+            }
+            other => panic!("path final backslash -> {other:?}"),
+        }
+        assert!(matches!(
+            repair_json(r#"{"path":"src/mai"#),
+            RepairOutcome::Unfixable(_)
+        ));
+    }
+
+    #[test]
+    fn a_short_escape_next_to_an_embedded_path_stays_that_escape() {
+        fn content(raw: &str, expected: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                    assert_eq!(value["content"], expected, "{raw} {value}");
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        content(r#"{"content":"hello\nworld"}"#, "hello\nworld");
+        content(
+            r#"{"content":"hello\nC:\temp\a.txt"}"#,
+            "hello\nC:\\temp\\a.txt",
+        );
+        content(
+            r#"{"content":"hello\nC:\temp\a.txt\nworld"}"#,
+            "hello\nC:\\temp\\a.txt\nworld",
+        );
+        content(
+            r#"{"content":"C:\temp\a.txt\nworld"}"#,
+            "C:\\temp\\a.txt\nworld",
+        );
+        content(
+            r#"{"content":"src\notes.txt\nmore"}"#,
+            "src\\notes.txt\nmore",
+        );
+        content(
+            r#"{"content":"C:\temp\a.txt\tmore"}"#,
+            "C:\\temp\\a.txt\tmore",
+        );
+        content(r#"{"content":"C:\temp\new"}"#, "C:\\temp\\new");
+        content(
+            r#"{"content":"C:\temp\a.txt\notes.txt"}"#,
+            "C:\\temp\\a.txt\\notes.txt",
+        );
+        content(
+            r#"{"content":"see C:\temp\a.txt today"}"#,
+            "see C:\\temp\\a.txt today",
+        );
+        content(r#"{"content":"tab\there"}"#, "tab\there");
+        content(
+            r#"{"content":"C:\temp\a.txt\fmore"}"#,
+            "C:\\temp\\a.txt\x0cmore",
+        );
+    }
+
+    #[test]
+    fn a_colon_inside_an_unquoted_value_stays_in_the_value() {
+        fn one_string(raw: &str, key: &str, expected: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } => {
+                    assert_eq!(
+                        value.as_object().map(serde_json::Map::len),
+                        Some(1),
+                        "{value}"
+                    );
+                    assert_eq!(value[key], expected, "{raw} {value}");
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        one_string(
+            r"{command: dir C:\Windows\System32\cmd.exe}",
+            "command",
+            r"dir C:\Windows\System32\cmd.exe",
+        );
+        one_string(
+            "{note: see https://example.com/a}",
+            "note",
+            "see https://example.com/a",
+        );
+        match repair_json(r"{command: dir C:\Windows\System32\cmd.exe, timeout: 3}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(
+                    value.as_object().map(serde_json::Map::len),
+                    Some(2),
+                    "{value}"
+                );
+                assert_eq!(value["command"], r"dir C:\Windows\System32\cmd.exe");
+                assert_eq!(value["timeout"], 3);
+                assert!(value.get("C").is_none(), "{value}");
+            }
+            other => panic!("command and timeout -> {other:?}"),
+        }
+        match repair_json(r"{path: C:\Windows\System32\cmd.exe}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], r"C:\Windows\System32\cmd.exe");
+            }
+            other => panic!("bare path -> {other:?}"),
+        }
+        match repair_json("{C: 1}") {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["C"], 1),
+            other => panic!("drive key -> {other:?}"),
+        }
+        match repair_json(r#"{https: "ok"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["https"], "ok");
+            }
+            other => panic!("https key -> {other:?}"),
+        }
+        match repair_json("{a: 1 b: 2}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["a"], 1);
+                assert_eq!(value["b"], 2);
+            }
+            other => panic!("missing comma -> {other:?}"),
+        }
+        assert!(matches!(
+            repair_json("{command: echo hi}"),
+            RepairOutcome::Unfixable(_)
+        ));
+    }
+
+    #[test]
     fn unquoted_extended_path_stays_one_string() {
         fn one_path(raw: &str, expected: &str) {
             match repair_json(raw) {
@@ -4840,9 +5080,11 @@ mod tests {
         let kept = normalize(&json!("src/a.txt"), &direct).expect("direct hit");
         assert_eq!(kept.value, "src/a.txt");
         let formatted = json!({"type": "string", "format": "date"});
-        let kept = normalize(&json!("b"), &formatted).expect("format");
-        assert_eq!(kept.value, "b");
-        assert!(kept.rewrites.is_empty());
+        let err = normalize(&json!("b"), &formatted).expect_err("format");
+        assert!(
+            err.to_string().contains("format was not evaluated"),
+            "{err}"
+        );
 
         let prefix = json!({
             "prefixItems": [{"type": "string", "pattern": "^a"}]
@@ -4879,20 +5121,42 @@ mod tests {
         let repaired = normalize(&json!("1"), &drafted).expect("schema beside ref");
         assert_eq!(repaired.value, json!(1));
 
-        let bounded = json!({
-            "$ref": "#/$defs/num",
-            "maximum": 10,
-            "$defs": {"num": {"type": "integer"}}
-        });
-        let repaired = normalize(&json!("11"), &bounded).expect("maximum blocks inline");
-        assert_eq!(repaired.value, json!("11"));
-
         let missing = json!({
             "$ref": "#/$defs/num",
             "$defs": {}
         });
         let repaired = normalize(&json!("1"), &missing).expect("missing target");
         assert_eq!(repaired.value, json!("1"));
+    }
+
+    #[test]
+    fn a_sibling_maximum_applies_after_a_local_ref() {
+        let schema = json!({
+            "$ref": "#/$defs/num",
+            "maximum": 10,
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!("1"), &schema).expect("inside");
+        assert_eq!(repaired.value, 1);
+        let err = normalize(&json!("11"), &schema).expect_err("outside");
+        assert!(err.to_string().contains("bounds"), "{err}");
+    }
+
+    #[test]
+    fn a_dynamic_ref_uses_the_local_target() {
+        let schema = json!({
+            "$dynamicRef": "#/$defs/num",
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!("1"), &schema).expect("dynamic");
+        assert_eq!(repaired.value, 1);
+        let remote = json!({"$ref": "https://example.com/num.json"});
+        let err = normalize(&json!("1"), &remote).expect_err("remote");
+        assert_eq!(err.to_string(), "remote ref was not evaluated");
+        assert!(!err.to_string().contains("example.com"));
+        let missing = json!({"$dynamicRef": "#/$defs/missing", "$defs": {}});
+        let repaired = normalize(&json!("1"), &missing).expect("missing");
+        assert_eq!(repaired.value, "1");
     }
 
     #[test]
@@ -4998,6 +5262,13 @@ mod tests {
         let open = preview_args(r#"{"path":"C:\dir\a^\notes"#);
         assert!(open.value.is_none());
         assert!(!open.complete);
+
+        let command = preview_args(r#"{"command":"dir C:\Windows\System32\cmd.exe"}"#);
+        assert!(command.complete, "{command:?}");
+        assert_eq!(
+            command.value.expect("command")["command"],
+            "dir C:\\Windows\\System32\\cmd.exe"
+        );
     }
 
     #[test]
@@ -5308,10 +5579,6 @@ mod tests {
             repair_json(r#"{"a":1} www.example.com"#),
             RepairOutcome::Unfixable(_)
         ));
-        assert!(matches!(
-            repair_json(r#"{"a":1} file.txt"#),
-            RepairOutcome::Unfixable(_)
-        ));
         match repair_json("{\"a\": 1}\nThanks") {
             RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
             other => panic!("Thanks is still prose -> {other:?}"),
@@ -5324,22 +5591,145 @@ mod tests {
 
     #[test]
     fn a_relative_path_or_quoted_string_after_json_is_not_prose() {
+        for raw in ["{\"a\":1} 'hello'", "```json\n{\"a\": 1}\n```\n'hello'"] {
+            let outcome = repair_json(raw);
+            assert!(
+                matches!(outcome, RepairOutcome::Unfixable(_)),
+                "{raw:?} -> {outcome:?}"
+            );
+        }
+        // The name is historical for this one repair. The fence note is the
+        // only rewrite: unwrap_fence returns before the prose note.
+        match repair_json("```json\n{\"a\": 1}\n```\n./notes.txt") {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value, json!({"a": 1}));
+                assert!(
+                    repairs.iter().any(|item| {
+                        item.kind == RewriteKind::Fence && item.detail == "unwrapped markdown fence"
+                    }),
+                    "{repairs:?}"
+                );
+                assert!(
+                    repairs
+                        .iter()
+                        .all(|item| item.detail != "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("fenced path -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_trailing_copy_of_a_string_value_is_prose() {
+        // #312: other.rs is the same one-dot filename as file.txt, so it is
+        // removed even though #298 listed that shape as unfixable.
+        for raw in [r#"{"path":"a.rs"} a.rs"#, r#"{"path":"a.rs"} other.rs"#] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert_eq!(value["path"], "a.rs", "{raw} -> {value}");
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail == "removed trailing prose"),
+                        "{raw} {repairs:?}"
+                    );
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_trailing_path_after_one_object_is_prose() {
         for raw in [
-            "{\"a\":1} ./notes.txt",
-            "{\"a\":1} ../temp\\a.txt",
-            "{\"a\":1} .\\notes.txt",
-            "{\"a\":1} 'hello'",
-            "```json\n{\"a\": 1}\n```\n./notes.txt",
-            "```json\n{\"a\": 1}\n```\n../temp\\a.txt",
-            "```json\n{\"a\": 1}\n```\n.\\notes.txt",
-            "```json\n{\"a\": 1}\n```\n'hello'",
-            "{\"a\":1} \\notes.txt",
-            "{\"a\":1} \\\\server\\share",
-            "{\"a\":1} \\nnotes.txt",
-            "```json\n{\"a\": 1}\n```\n\\notes.txt",
-            "```json\n{\"a\": 1}\n```\n\\\\server\\share",
-            "{a: {b: 1} \\\\server\\share",
+            r#"{"a":1} file.txt"#,
+            r#"{"a":1} ./notes.txt"#,
+            r#"{"path":"a.rs"} ./a.rs"#,
+            r#"{"a":1} ../temp\a.txt"#,
+            r#"{"a":1} .\notes.txt"#,
+            r#"{"a":1} \notes.txt"#,
+            r#"{"a":1} \\server\share"#,
+            r#"{"path":"a.rs"} C:\src\a.rs"#,
+            r#"{"a":1} \nnotes.txt"#,
         ] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail == "removed trailing prose"),
+                        "{raw} {repairs:?}"
+                    );
+                    assert!(
+                        value.get("b").is_none(),
+                        "{raw} kept a second value {value}"
+                    );
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+        match repair_json(r#"{"a":1} ./notes.txt"#) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("{other:?}"),
+        }
+        match repair_json(r#"{"path":"a.rs"} C:\src\a.rs"#) {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["path"], "a.rs"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_trailing_label_after_one_object_is_prose() {
+        for raw in [r#"{"a":1} See: note"#, r#"{"a":1} "b": later"#] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert_eq!(value["a"], 1, "{raw} -> {value}");
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail == "removed trailing prose"),
+                        "{raw} {repairs:?}"
+                    );
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+        for raw in [
+            r#"{"a":1} "hello""#,
+            r#"{"a":1} "a:b""#,
+            r#"{"a":1} {"b":2}"#,
+        ] {
+            let outcome = repair_json(raw);
+            assert!(
+                matches!(outcome, RepairOutcome::Unfixable(_)),
+                "{raw:?} -> {outcome:?}"
+            );
+        }
+        match repair_json("{a: 1 b: 2}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["a"], 1);
+                assert_eq!(value["b"], 2);
+            }
+            other => panic!("open object commas -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sentence_after_a_one_element_string_array_is_prose() {
+        match repair_json(r#"["a.rs"] then edit"#) {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value, json!(["a.rs"]));
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail == "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("dotted array tail -> {other:?}"),
+        }
+        for raw in ["[TODO] fix it", r#"["TODO"] fix it"#, r#"["a.rs"] {"b":2}"#] {
             let outcome = repair_json(raw);
             assert!(
                 matches!(outcome, RepairOutcome::Unfixable(_)),
@@ -5894,16 +6284,12 @@ mod tests {
             "propertyNames": {"pattern": "^.$"}
         });
         let err = normalize(&json!({"ab": "1"}), &schema).expect_err("long");
-        assert_eq!(
-            err.to_string(),
-            "coerced value has a property name outside the schema"
-        );
+        assert_eq!(err.to_string(), "propertyNames pattern does not match");
         let repaired = normalize(&json!({"a": "1"}), &schema).expect("short");
         assert_eq!(repaired.value["a"], 1);
 
-        let already = normalize(&json!({"ab": 1}), &schema).expect("already");
-        assert_eq!(already.value["ab"], 1);
-        assert!(already.rewrites.is_empty());
+        let err = normalize(&json!({"ab": 1}), &schema).expect_err("already");
+        assert_eq!(err.to_string(), "propertyNames pattern does not match");
 
         let invalid = json!({
             "additionalProperties": {"type": "integer"},
@@ -7081,8 +7467,11 @@ mod tests {
         });
         let repaired = normalize(&json!("true"), &schema).expect("then");
         assert_eq!(repaired.value, true);
-        let repaired = normalize(&json!("1"), &schema).expect("else");
-        assert_eq!(repaired.value, 1);
+        // "1" is a boolean string, so the boolean `if` matches.
+        let repaired = normalize(&json!("1"), &schema).expect("boolean one");
+        assert_eq!(repaired.value, true);
+        let repaired = normalize(&json!("2"), &schema).expect("else");
+        assert_eq!(repaired.value, 2);
         let kept = normalize(&json!("hello"), &schema).expect("neither");
         assert_eq!(kept.value, "hello");
         assert!(kept.rewrites.is_empty());
@@ -7170,20 +7559,20 @@ mod tests {
         let kept = normalize(&json!("1"), &rival).expect("rival");
         assert_eq!(kept.value, 1);
 
-        let err = normalize(&json!("1"), &json!({"type": "integer", "format": "date"}))
-            .expect_err("format");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let repaired = normalize(&json!("1"), &json!({"type": "integer", "format": "date"}))
+            .expect("format does not block");
+        assert_eq!(repaired.value, 1);
     }
 
     #[test]
     fn content_keywords_are_not_skipped_by_coercion() {
         let encoding = json!({"type": "integer", "contentEncoding": "base64"});
-        let err = normalize(&json!("1"), &encoding).expect_err("encoding");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let repaired = normalize(&json!("1"), &encoding).expect("encoding");
+        assert_eq!(repaired.value, 1);
 
         let media = json!({"type": "integer", "contentMediaType": "text/plain"});
-        let err = normalize(&json!("1"), &media).expect_err("media");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let repaired = normalize(&json!("1"), &media).expect("media");
+        assert_eq!(repaired.value, 1);
 
         let nested = json!({
             "type": "integer",
@@ -7246,8 +7635,12 @@ mod tests {
         let schema = json!({
             "oneOf": [{"type": "integer"}, {"type": "boolean"}]
         });
-        let repaired = normalize(&json!("1"), &schema).expect("integer");
-        assert_eq!(repaired.value, 1);
+        let repaired = normalize(&json!("2"), &schema).expect("integer");
+        assert_eq!(repaired.value, 2);
+        // "1" matches both the integer and the boolean branch.
+        let kept = normalize(&json!("1"), &schema).expect("both one and true");
+        assert_eq!(kept.value, "1");
+        assert!(kept.rewrites.is_empty(), "{:?}", kept.rewrites);
         let repaired = normalize(&json!("true"), &schema).expect("bool");
         assert_eq!(repaired.value, true);
         let kept = normalize(&json!("hello"), &schema).expect("neither");
@@ -7270,8 +7663,12 @@ mod tests {
         let any = json!({
             "anyOf": [{"type": "integer"}, {"type": "boolean"}]
         });
-        let repaired = normalize(&json!("1"), &any).expect("any");
-        assert_eq!(repaired.value, 1);
+        let repaired = normalize(&json!("2"), &any).expect("any integer");
+        assert_eq!(repaired.value, 2);
+        // "1" matches both branches, so anyOf does not pick one.
+        let kept = normalize(&json!("1"), &any).expect("any both");
+        assert_eq!(kept.value, "1");
+        assert!(kept.rewrites.is_empty(), "{:?}", kept.rewrites);
 
         let duplicate = json!({
             "oneOf": [{"type": "integer"}, {"type": "integer"}]
@@ -9437,6 +9834,324 @@ mod tests {
         assert_eq!(
             normalize(&dotted, &schema).expect("dotted").value["path"],
             "C:\\nWhat.txt"
+        );
+    }
+
+    fn args(raw: &str, schema: &Value) -> Repaired {
+        repair_args(&RepairRequest::new("tool", raw, Some(schema))).expect(raw)
+    }
+
+    #[test]
+    fn a_string_property_keeps_an_unquoted_phrase() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "integer"},
+                "note": {"type": "string"},
+                "title": {"type": "string"}
+            }
+        });
+        let repaired = args("{command: echo hi}", &schema);
+        assert_eq!(repaired.value["command"], "echo hi");
+        let repaired = args("{command: echo \"hi there\"}", &schema);
+        assert_eq!(repaired.value["command"], "echo \"hi there\"");
+        let repaired = args("{command: echo 'hi there'}", &schema);
+        assert_eq!(repaired.value["command"], "echo 'hi there'");
+        let repaired = args("{command: echo hi && echo bye}", &schema);
+        assert_eq!(repaired.value["command"], "echo hi && echo bye");
+        let repaired = args("{command: echo hi, timeout: 3}", &schema);
+        assert_eq!(repaired.value["command"], "echo hi");
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = args(
+            r"{command: dir C:\Windows\System32\cmd.exe, timeout: 3}",
+            &schema,
+        );
+        assert_eq!(
+            repaired.value["command"],
+            "dir C:\\Windows\\System32\\cmd.exe"
+        );
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = args("{note: see http://example.com/a}", &schema);
+        assert_eq!(repaired.value["note"], "see http://example.com/a");
+        assert!(matches!(
+            repair_json("{title: rock 'n' roll}"),
+            RepairOutcome::Unfixable(_)
+        ));
+        let repaired = args("{title: rock 'n' roll}", &schema);
+        assert_eq!(repaired.value["title"], "rock 'n' roll");
+        assert!(matches!(
+            repair_json("{command: echo hi}"),
+            RepairOutcome::Unfixable(_)
+        ));
+        assert!(matches!(
+            repair_json("{a: hello world}"),
+            RepairOutcome::Unfixable(_)
+        ));
+    }
+
+    #[test]
+    fn a_hex_token_in_a_string_property_stays_text() {
+        let string_schema = json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}}
+        });
+        let integer_schema = json!({
+            "type": "object",
+            "properties": {"command": {"type": "integer"}}
+        });
+        let repaired = args("{command: 0x10}", &string_schema);
+        assert_eq!(repaired.value["command"], "0x10");
+        let repaired = args("{command: 0x10}", &integer_schema);
+        assert_eq!(repaired.value["command"], 16);
+        assert!(matches!(
+            repair_json("{command: 0x10}"),
+            RepairOutcome::Repaired { value, .. } if value["command"] == 16
+        ));
+        assert!(matches!(
+            repair_json("{command: 0x}"),
+            RepairOutcome::Unfixable(_)
+        ));
+    }
+
+    #[test]
+    fn a_duration_suffix_on_an_integer_is_that_integer() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"timeout": {"type": "integer"}}
+        });
+        let repaired = args("{timeout: 3s}", &schema);
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = normalize(&json!({"timeout": "30s"}), &schema).expect("30s");
+        assert_eq!(repaired.value["timeout"], 30);
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "integer string 30s"),
+            "{:?}",
+            repaired.rewrites
+        );
+        let both = json!({
+            "type": "object",
+            "properties": {"timeout": {"type": ["string", "integer"]}}
+        });
+        let repaired = normalize(&json!({"timeout": "30s"}), &both).expect("union");
+        assert_eq!(repaired.value["timeout"], "30s");
+        for raw in ["{timeout: 3sec}", "{timeout: 3m}", "{timeout: 3S}"] {
+            assert!(
+                repair_args(&RepairRequest::new("tool", raw, Some(&schema))).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn yes_no_and_one_coerce_to_a_boolean() {
+        let schema = json!({"type": "boolean"});
+        for (text, bit, word) in [
+            ("yes", true, "yes"),
+            ("YES", true, "yes"),
+            ("no", false, "no"),
+            ("1", true, "1"),
+            ("0", false, "0"),
+        ] {
+            let repaired = normalize(&json!(text), &schema).expect(text);
+            assert_eq!(repaired.value, bit, "{text}");
+            assert!(
+                repaired
+                    .rewrites
+                    .iter()
+                    .any(|item| item.detail == format!("boolean string {word}")),
+                "{text} {:?}",
+                repaired.rewrites
+            );
+        }
+        for text in ["2", "true story", "01", "on"] {
+            let repaired = normalize(&json!(text), &schema).expect(text);
+            assert_eq!(repaired.value, text);
+        }
+        let union = json!({"type": ["boolean", "string"]});
+        let repaired = normalize(&json!("yes"), &union).expect("union");
+        assert_eq!(repaired.value, "yes");
+    }
+
+    #[test]
+    fn a_string_enum_matches_one_ascii_case() {
+        let schema = json!({"type": "string", "enum": ["add", "list"]});
+        let repaired = normalize(&json!("List"), &schema).expect("list");
+        assert_eq!(repaired.value, "list");
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "enum list"),
+            "{:?}",
+            repaired.rewrites
+        );
+        let repaired = normalize(&json!("add"), &schema).expect("exact");
+        assert_eq!(repaired.value, "add");
+        assert!(repaired.rewrites.is_empty(), "{:?}", repaired.rewrites);
+        let both = json!({"type": "string", "enum": ["add", "Add"]});
+        let repaired = normalize(&json!("ADD"), &both).expect("two");
+        assert_eq!(repaired.value, "ADD");
+        let boolean = json!({"type": "boolean"});
+        let repaired = normalize(&json!("TRUE"), &boolean).expect("true");
+        assert_eq!(repaired.value, true);
+    }
+
+    #[test]
+    fn format_and_content_keywords_are_evaluated() {
+        let email = json!({"type": "string", "format": "email"});
+        assert_eq!(
+            normalize(&json!("a@b.co"), &email).expect("email").value,
+            "a@b.co"
+        );
+        assert!(
+            normalize(&json!("not-an-email"), &email)
+                .expect_err("email")
+                .to_string()
+                .contains("value does not match format")
+        );
+        let ip = json!({"type": "string", "format": "ipv4"});
+        assert_eq!(
+            normalize(&json!("127.0.0.1"), &ip).expect("ip").value,
+            "127.0.0.1"
+        );
+        assert!(
+            normalize(&json!("999.1.1.1"), &ip)
+                .expect_err("ip")
+                .to_string()
+                .contains("value does not match format")
+        );
+        let int64 = json!({"type": "integer", "format": "int64"});
+        assert_eq!(normalize(&json!("1"), &int64).expect("int64").value, 1);
+        assert!(
+            normalize(&json!(9223372036854775808u64), &int64)
+                .expect_err("huge")
+                .to_string()
+                .contains("format")
+        );
+        let date = json!({"type": "string", "format": "date"});
+        assert!(
+            normalize(&json!("b"), &date)
+                .expect_err("date")
+                .to_string()
+                .contains("format was not evaluated")
+        );
+        let custom = json!({"type": "string", "format": "email-address-custom"});
+        assert!(
+            normalize(&json!("a@b.co"), &custom)
+                .expect_err("custom")
+                .to_string()
+                .contains("format was not evaluated")
+        );
+        let b64 = json!({"type": "string", "contentEncoding": "base64"});
+        assert_eq!(normalize(&json!("YQ=="), &b64).expect("b64").value, "YQ==");
+        assert!(
+            normalize(&json!("!!!"), &b64)
+                .expect_err("b64")
+                .to_string()
+                .contains("contentEncoding")
+        );
+        let url = json!({"type": "string", "contentEncoding": "base64url"});
+        assert_eq!(normalize(&json!("YQ"), &url).expect("url").value, "YQ");
+        assert!(
+            normalize(&json!("!!!"), &url)
+                .expect_err("url")
+                .to_string()
+                .contains("contentEncoding")
+        );
+        let plain = json!({"type": "string", "contentMediaType": "text/plain"});
+        assert_eq!(normalize(&json!("hi"), &plain).expect("plain").value, "hi");
+        let content = json!({
+            "type": "string",
+            "contentMediaType": "application/json",
+            "contentSchema": {"type": "integer"}
+        });
+        let err = normalize(&json!("nope"), &content).expect_err("content");
+        assert!(err.to_string().contains("contentSchema"), "{err}");
+        assert_eq!(normalize(&json!("1"), &content).expect("kept").value, "1");
+    }
+
+    #[test]
+    fn an_unchanged_value_still_checks_property_names() {
+        let schema = json!({"propertyNames": {"pattern": "^a"}});
+        let err = normalize(&json!({"b": 1}), &schema).expect_err("miss");
+        assert!(err.to_string().contains("propertyNames"), "{err}");
+        assert_eq!(
+            normalize(&json!({"a": 1}), &schema).expect("hit").value["a"],
+            1
+        );
+        let length = json!({"propertyNames": {"maxLength": 1}});
+        let kept = normalize(&json!({"ab": 1}), &length).expect("length");
+        assert_eq!(kept.value["ab"], 1);
+        assert!(kept.rewrites.is_empty());
+    }
+
+    fn path_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}}
+        })
+    }
+
+    #[test]
+    fn filepath_alias_matches_any_ascii_case() {
+        let schema = path_schema();
+        for key in ["filepath", "filePath", "FilePath", "FILEPATH"] {
+            let repaired = normalize(&json!({key: "a.rs"}), &schema).expect(key);
+            assert_eq!(repaired.value["path"], "a.rs", "{key}");
+            assert!(
+                repaired
+                    .rewrites
+                    .iter()
+                    .any(|item| item.detail == format!("renamed {key} to path")),
+                "{key} {:?}",
+                repaired.rewrites
+            );
+        }
+    }
+
+    #[test]
+    fn filename_pathname_and_file_hyphen_path_rename_to_path() {
+        let schema = path_schema();
+        for key in ["filename", "pathName", "file-path"] {
+            let repaired = normalize(&json!({key: "a.rs"}), &schema).expect(key);
+            assert_eq!(repaired.value["path"], "a.rs", "{key}");
+        }
+        for key in ["fileName", "cmd", "text"] {
+            let repaired = normalize(&json!({key: "a.rs"}), &schema).expect(key);
+            assert_eq!(repaired.value[key], "a.rs", "{key}");
+            assert!(repaired.value.get("path").is_none(), "{key}");
+        }
+        let two = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "file": {"type": "string"}
+            }
+        });
+        let err = normalize(&json!({"filepath": "a.rs"}), &two).expect_err("two paths");
+        assert!(matches!(err, RepairError::Ambiguous(_)), "{err}");
+    }
+
+    #[test]
+    fn a_disagreeing_alias_keeps_the_canonical_key() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"}
+            }
+        });
+        let repaired = normalize(&json!({"path": "a.rs", "file": "b.rs"}), &schema).expect("drop");
+        assert_eq!(repaired.value["path"], "a.rs");
+        assert!(repaired.value.get("file").is_none());
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "dropped alias file")
         );
     }
 
