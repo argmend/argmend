@@ -1570,9 +1570,10 @@ mod tests {
         assert_eq!(note.pointer.as_deref(), Some("/a"));
 
         let err = normalize(&json!({"a": "9"}), &schema).expect_err("bound");
-        let text = err.to_string();
-        assert!(text.contains("/a"), "{text}");
-        assert!(text.contains("outside the schema bounds"), "{text}");
+        assert_eq!(
+            err.to_string(),
+            "/a: coerced value is outside the schema bounds"
+        );
     }
 
     #[test]
@@ -2280,7 +2281,10 @@ mod tests {
             "additionalProperties": false
         });
         let err = normalize(&json!({"z": "50", "a": "1"}), &late).expect_err("alias first");
-        assert!(err.to_string().contains("/z"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "/z: coerced value is outside the schema bounds"
+        );
         let err = normalize(&json!({"text": "50"}), &schema).expect_err("alias");
         assert!(err.to_string().contains("/text"), "{err}");
     }
@@ -2545,7 +2549,7 @@ mod tests {
             repaired
                 .rewrites
                 .iter()
-                .any(|item| { item.kind == RewriteKind::Empty && item.detail.contains("[]") })
+                .any(|item| item.kind == RewriteKind::Empty && item.detail == "empty input is []")
         );
 
         let text = json!({"type": "string"});
@@ -3109,7 +3113,7 @@ mod tests {
             repaired
                 .rewrites
                 .iter()
-                .any(|rewrite| rewrite.detail.contains("{}"))
+                .any(|rewrite| rewrite.detail == "empty input is {}")
         );
 
         let array = json!({"type": "array"});
@@ -7468,9 +7472,10 @@ mod tests {
             }
         });
         let err = normalize(&json!({"n": "9"}), &property_any).expect_err("property anyOf");
-        let text = err.to_string();
-        assert!(text.contains("/n"), "{err}");
-        assert!(text.contains("outside the schema bounds"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "/n: coerced value is outside the schema bounds"
+        );
         let repaired = normalize(&json!({"n": "2"}), &property_any).expect("property anyOf inside");
         assert_eq!(repaired.value["n"], 2);
 

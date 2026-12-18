@@ -1054,7 +1054,7 @@ fn missing_required_on_an_object_stays() {
 fn pattern_mismatch_is_an_error_and_a_match_stays() {
     let schema = json!({"type": "string", "pattern": "^a+$"});
     let err = normalize(&json!("b"), &schema).expect_err("pattern");
-    assert!(err.to_string().contains("pattern"), "{err}");
+    assert_eq!(err.to_string(), "value does not match pattern");
     let repaired = normalize(&json!("aa"), &schema).expect("match");
     assert_eq!(repaired.value, json!("aa"));
     assert!(repaired.rewrites.is_empty());
@@ -1109,8 +1109,11 @@ fn checker_rejects_a_dropped_applicator_field() {
         "additionalProperties": false,
         "allOf": [{"properties": {"line": {"type": "integer"}}}]
     });
-    assert!(rewritten_violation(&additional, &before, &stripped).is_some());
-    assert!(normalize(&before, &additional).is_err());
+    assert_eq!(
+        rewritten_violation(&additional, &before, &stripped).as_deref(),
+        Some("dropped 'line' named by allOf")
+    );
+    normalize(&before, &additional).expect_err("additional drops or refuses the line");
 }
 
 #[test]
@@ -1119,8 +1122,11 @@ fn checker_rejects_a_number_past_a_nested_maximum() {
         "type": "integer",
         "oneOf": [{"maximum": 3}, {"minimum": 10}]
     });
-    assert!(normalize(&json!("9"), &schema).is_err());
-    assert!(rewritten_violation(&schema, &json!("9"), &json!(9)).is_some());
+    normalize(&json!("9"), &schema).expect_err("nine");
+    assert_eq!(
+        rewritten_violation(&schema, &json!("9"), &json!(9)).as_deref(),
+        Some("leaf 9")
+    );
     let repaired = normalize(&json!("2"), &schema).expect("inside");
     assert_eq!(repaired.value, json!(2));
     assert!(rewritten_violation(&schema, &json!("2"), &repaired.value).is_none());
@@ -1143,13 +1149,19 @@ fn checker_allows_an_unchanged_sibling_that_is_not_a_number() {
 #[test]
 fn checker_rejects_a_value_that_matches_two_integer_branches() {
     let schema = json!({"oneOf": [{"type": "integer"}, {"type": "integer"}]});
-    assert!(rewritten_violation(&schema, &json!("1"), &json!(1)).is_some());
+    assert_eq!(
+        rewritten_violation(&schema, &json!("1"), &json!(1)).as_deref(),
+        Some("leaf 1")
+    );
 }
 
 #[test]
 fn checker_rejects_a_short_string_that_was_coerced_away() {
     let schema = json!({"type": "integer", "minLength": 5});
-    assert!(rewritten_violation(&schema, &json!("1"), &json!(1)).is_some());
+    assert_eq!(
+        rewritten_violation(&schema, &json!("1"), &json!(1)).as_deref(),
+        Some("minLength 5")
+    );
     assert!(rewritten_violation(&schema, &json!("100000"), &json!(100000)).is_none());
 }
 
