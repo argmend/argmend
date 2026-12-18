@@ -142,10 +142,25 @@ fn path_string_remainder(rest: &str) -> Option<&str> {
     let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
     let value = stream.next()?.ok()?;
     let text = value.as_str()?;
-    if !is_path_token(text) && !text.contains('\\') && !text.contains('/') {
+    if !quoted_tail_is_path(text) {
         return None;
     }
     rest.get(stream.byte_offset()..)
+}
+
+/// A quoted tail is a path only for a path token, `scheme://`, or a `//` prefix.
+fn quoted_tail_is_path(text: &str) -> bool {
+    is_path_token(text) || text.starts_with("//") || text_has_scheme(text)
+}
+
+fn text_has_scheme(text: &str) -> bool {
+    let Some((scheme, _)) = text.split_once("://") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
 }
 
 /// `"word":` with the colon immediately after that one quoted token.
