@@ -1384,7 +1384,7 @@ fn take_string_body(chars: &[char], open: usize) -> (usize, Vec<char>) {
                 body.push('\\');
                 return (chars.len(), body);
             }
-            if chars[index + 1] == '"' && path_backslash_closes(chars, &body, index) {
+            if chars[index + 1] == '"' && backslash_quote_closes(chars, &body, index) {
                 body.push('\\');
                 return (index + 1, body);
             }
@@ -1407,6 +1407,19 @@ fn take_string_body(chars: &[char], open: usize) -> (usize, Vec<char>) {
 /// including when the text after it is `}` or a comma.
 fn path_backslash_closes(chars: &[char], body: &[char], backslash: usize) -> bool {
     could_be_path_prefix(body) && quote_ends_the_string(chars, backslash + 2)
+}
+
+/// `\"` closes a non-path string when the next character ends that string.
+/// A colon stays inside the text, so `{\"a\":1}` is not cut at `\":\"`.
+fn backslash_quote_closes(chars: &[char], body: &[char], backslash: usize) -> bool {
+    if path_backslash_closes(chars, body, backslash) {
+        return true;
+    }
+    let after = skip_ascii_ws(chars, backslash + 2);
+    if after < chars.len() && chars[after] == ':' {
+        return false;
+    }
+    quote_ends_the_string(chars, backslash + 2)
 }
 
 fn could_be_path_prefix(body: &[char]) -> bool {

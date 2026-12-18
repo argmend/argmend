@@ -1282,6 +1282,42 @@ fn neighbor_colon_in_a_value() {
     }
 }
 
+fn final_backslash_reason(raw: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            let Some(text) = value
+                .as_object()
+                .and_then(|object| object.values().find_map(Value::as_str))
+            else {
+                return Some(format!("{raw} has no string"));
+            };
+            if !text.ends_with('\\') {
+                return Some(format!("{raw} -> {text:?}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_final_backslash() {
+    assert_eq!(
+        final_backslash_reason(r#"{"content":"ends with \", "n": 1}"#),
+        None
+    );
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_final_backslash_stays_one_character(key in "[a-z]{1,3}") {
+        let raw = format!("{{\"{key}\":\"ends with \\\"}}");
+        prop_assert_eq!(final_backslash_reason(&raw), None);
+    }
+}
+
 fn escape_beside_path_reason(letter: char) -> Option<String> {
     let control = match letter {
         'n' => '\n',

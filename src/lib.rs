@@ -201,6 +201,8 @@ pub enum RepairError {
 /// A repeated XML parameter name is [`RepairOutcome::Ambiguous`].
 /// An unescaped quote inside a string is Ambiguous too.
 /// A Windows path keeps its backslashes, including one inside a sentence.
+/// A final `\` in a string that is not a path is that character, and the
+/// quote after it still closes the string.
 /// A `\n`, `\t`, `\r`, `\b`, or `\f` before that path, or after it when
 /// the following word has no `.`, `\`, or `/`, stays that escape.
 /// A relative path keeps them too, including `src\notes.txt`, `.\notes.txt`,
@@ -3891,6 +3893,26 @@ mod tests {
             ),
             "a label after a space stays two words"
         );
+    }
+
+    #[test]
+    fn a_final_backslash_in_a_string_is_a_character() {
+        match repair_json(r#"{"k":"ends with \"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["k"], "ends with \\");
+            }
+            other => panic!("final backslash -> {other:?}"),
+        }
+        match repair_json(r#"{"path":"C:\temp\"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["path"], "C:\\temp\\");
+            }
+            other => panic!("path final backslash -> {other:?}"),
+        }
+        assert!(matches!(
+            repair_json(r#"{"path":"src/mai"#),
+            RepairOutcome::Unfixable(_)
+        ));
     }
 
     #[test]
