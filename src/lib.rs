@@ -199,6 +199,11 @@ pub enum RepairError {
 /// Syntax repair only. Empty input and garbage stay [`RepairOutcome::Unfixable`].
 ///
 /// A repeated XML parameter name is [`RepairOutcome::Ambiguous`].
+/// A later attribute on `<parameter="name">` is not part of the name, and a
+/// `>` inside its quotes does not end the tag. `name=path` with no quotes is
+/// the name `path`. A sentence after a finished parameter list is removed,
+/// same as a sentence after one object. `<parameter name="path"/>` is an
+/// empty string.
 /// An unescaped quote inside a string is Ambiguous too.
 /// A Windows path keeps its backslashes, including one inside a sentence.
 /// A final `\` in a string that is not a path is that character, and the
@@ -1176,6 +1181,57 @@ mod tests {
             }
             other => panic!("expected both repaired, got {other:?}"),
         }
+        match repair_json(r#"<parameter name=path>src</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "src", "{value}");
+            }
+            other => panic!("unquoted name -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sentence_after_xml_parameters_is_prose() {
+        match repair_json(r#"<parameter name="path">src</parameter> thanks"#) {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value["path"], "src", "{value}");
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail == "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("sentence after parameters -> {other:?}"),
+        }
+        match repair_json(
+            r#"<parameter name="a">1</parameter> and <parameter name="b">2</parameter>"#,
+        ) {
+            RepairOutcome::Unfixable(reason) => {
+                assert!(
+                    reason.contains("trailing text after xml parameters"),
+                    "{reason}"
+                );
+            }
+            other => panic!("text between tags -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_self_closing_parameter_is_an_empty_string() {
+        for raw in [r#"<parameter name="path"/>"#, r#"<parameter="path"/>"#] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } => {
+                    assert_eq!(value["path"], "", "{raw} -> {value}");
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+        match repair_json(r#"<parameter name="path">src"#) {
+            RepairOutcome::Unfixable(reason) => {
+                assert!(reason.contains("not closed"), "{reason}");
+            }
+            other => panic!("missing closer -> {other:?}"),
+        }
     }
 
     #[test]
@@ -1198,13 +1254,17 @@ mod tests {
             }
             other => panic!("greater-than in the body -> {other:?}"),
         }
-        assert!(
-            matches!(
-                repair_json(r#"<parameter="path" note="a>b">hello</parameter>"#),
-                RepairOutcome::Unfixable(_)
-            ),
-            "shorthand trailing text stays unfixable"
-        );
+        for raw in [
+            r#"<parameter="path" note="ab">hello</parameter>"#,
+            r#"<parameter="path" note="a>b">hello</parameter>"#,
+        ] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } => {
+                    assert_eq!(value["path"], "hello", "{raw} -> {value}");
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
         match repair_json("<parameter name='path' note='a>b'>hello</parameter>") {
             RepairOutcome::Repaired { value, .. } => {
                 assert_eq!(value["path"], "hello", "{value}");
@@ -1539,7 +1599,8 @@ mod tests {
 
     #[test]
     fn trailing_text_after_xml_parameters_is_unfixable() {
-        let raw = r#"<parameter name="file">a.rs</parameter> leftover"#;
+        // A one-word sentence is prose. A hostname is not.
+        let raw = r#"<parameter name="file">a.rs</parameter> www.example.com"#;
         assert!(matches!(repair_json(raw), RepairOutcome::Unfixable(_)));
         let between = r#"<parameter name="a">1</parameter> junk <parameter name="b">2</parameter>"#;
         assert!(matches!(repair_json(between), RepairOutcome::Unfixable(_)));

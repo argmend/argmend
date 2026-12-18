@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::{RepairError, RepairOptions, RepairOutcome, Rewrite};
+use crate::{RepairError, RepairOptions, RepairOutcome, Rewrite, RewriteKind};
 
 pub(crate) fn unwrap_fence(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -395,27 +395,41 @@ pub(crate) fn xml_parameters(
         }
         found = true;
         let after = &rest[start + "<parameter".len()..];
-        let (name, after_name) = parameter_name(after)?;
-        let Some(content_end) = after_name.find("</parameter>") else {
-            return Err(RepairError::Unfixable(
-                "xml parameter tag is not closed".into(),
-            ));
-        };
-        let content = trim_parameter_body(&after_name[..content_end]);
+        let (name, after_name, self_closing) = parameter_name(after)?;
+        let content_owned;
+        if self_closing {
+            content_owned = String::new();
+            rest = after_name;
+        } else {
+            let Some(content_end) = after_name.find("</parameter>") else {
+                return Err(RepairError::Unfixable(
+                    "xml parameter tag is not closed".into(),
+                ));
+            };
+            content_owned = trim_parameter_body(&after_name[..content_end]).to_string();
+            rest = &after_name[content_end + "</parameter>".len()..];
+        }
         if object.contains_key(&name) {
             return Err(RepairError::Ambiguous(format!(
                 "xml parameter '{name}' is repeated"
             )));
         }
-        let (value, more) = parameter_value(content, options)?;
+        let (value, more) = parameter_value(&content_owned, options)?;
         rewrites.extend(more);
         object.insert(name, value);
-        rest = &after_name[content_end + "</parameter>".len()..];
     }
     if !rest.trim().is_empty() {
-        return Err(RepairError::Unfixable(
-            "trailing text after xml parameters".into(),
-        ));
+        if suffix_is_only_prose(rest) {
+            rewrites.push(Rewrite {
+                kind: RewriteKind::Syntax,
+                detail: "removed trailing prose".to_string(),
+                pointer: None,
+            });
+        } else {
+            return Err(RepairError::Unfixable(
+                "trailing text after xml parameters".into(),
+            ));
+        }
     }
     if !found || object.is_empty() {
         return Err(RepairError::Unfixable(
@@ -444,31 +458,6 @@ fn closing_quote_index(body: &str, quote: char) -> Option<usize> {
     } else {
         body.find(quote)
     }
-}
-
-/// Drop one pair of quotes around a `<parameter=...>` name.
-/// After the closer, only whitespace may remain. An empty name is refused.
-fn unquote_shorthand_name(raw_name: &str) -> Result<String, RepairError> {
-    let Some(quote) = raw_name
-        .chars()
-        .next()
-        .filter(|ch| *ch == '"' || *ch == '\'')
-    else {
-        return Ok(raw_name.to_string());
-    };
-    let body = &raw_name[quote.len_utf8()..];
-    let end = closing_quote_index(body, quote)
-        .ok_or_else(|| RepairError::Unfixable("xml parameter name quote is not closed".into()))?;
-    let name = &body[..end];
-    if name.is_empty() {
-        return Err(RepairError::Unfixable("xml parameter name is empty".into()));
-    }
-    if !body[end + quote.len_utf8()..].trim().is_empty() {
-        return Err(RepairError::Unfixable(
-            "xml parameter name has trailing text".into(),
-        ));
-    }
-    Ok(name.to_string())
 }
 
 /// Byte index of the tag `>` after a `name=` value.
@@ -506,38 +495,121 @@ fn tag_closer_after_name(after_name: &str) -> Result<usize, RepairError> {
     ))
 }
 
-fn parameter_name(after: &str) -> Result<(String, &str), RepairError> {
+fn parameter_name(after: &str) -> Result<(String, &str, bool), RepairError> {
     let after = after.trim_start();
     if let Some(rest) = after.strip_prefix('=') {
         let rest = rest.trim_start();
-        let end = rest
-            .find('>')
-            .ok_or_else(|| RepairError::Unfixable("xml parameter name is not closed".into()))?;
-        let raw_name = rest[..end].trim();
-        if raw_name.is_empty() {
-            return Err(RepairError::Unfixable("xml parameter name is empty".into()));
-        }
-        let name = unquote_shorthand_name(raw_name)?;
-        return Ok((name, &rest[end + 1..]));
+        let end = tag_closer_after_name(rest)?;
+        let name = read_tag_interior(&rest[..end])?;
+        let self_closing = rest[..end].trim_end().ends_with('/');
+        return Ok((name, &rest[end + 1..], self_closing));
     }
     let Some(rest) = after.strip_prefix("name=") else {
         return Err(RepairError::Unfixable("xml parameter has no name".into()));
     };
-    let quote = rest
-        .chars()
-        .next()
-        .filter(|ch| *ch == '"' || *ch == '\'')
-        .ok_or_else(|| RepairError::Unfixable("xml parameter name is not quoted".into()))?;
-    let rest = &rest[1..];
-    let end = closing_quote_index(rest, quote)
-        .ok_or_else(|| RepairError::Unfixable("xml parameter name quote is not closed".into()))?;
-    let name = &rest[..end];
-    if name.is_empty() {
-        return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        let quote = rest.chars().next().expect("quote");
+        let body = &rest[quote.len_utf8()..];
+        let end = closing_quote_index(body, quote).ok_or_else(|| {
+            RepairError::Unfixable("xml parameter name quote is not closed".into())
+        })?;
+        let name = &body[..end];
+        if name.is_empty() {
+            return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+        }
+        let after_name = &body[end + quote.len_utf8()..];
+        let gt = tag_closer_after_name(after_name)?;
+        let self_closing = after_name[..gt].trim_end().ends_with('/');
+        skip_quoted_attributes(after_name[..gt].trim_end().trim_end_matches('/').trim())?;
+        return Ok((name.to_string(), &after_name[gt + 1..], self_closing));
     }
-    let after_name = &rest[end + 1..];
+    let name_end = rest
+        .find(|ch: char| ch.is_whitespace() || ch == '/' || ch == '>')
+        .unwrap_or(rest.len());
+    let name = &rest[..name_end];
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Err(RepairError::Unfixable(
+            "xml parameter name is not quoted".into(),
+        ));
+    }
+    let after_name = &rest[name_end..];
     let gt = tag_closer_after_name(after_name)?;
-    Ok((name.to_string(), &after_name[gt + 1..]))
+    let self_closing = after_name[..gt].trim_end().ends_with('/');
+    skip_quoted_attributes(after_name[..gt].trim_end().trim_end_matches('/').trim())?;
+    Ok((name.to_string(), &after_name[gt + 1..], self_closing))
+}
+
+/// Name plus quoted attributes inside one tag, before the `>`.
+/// A trailing `/` is the self-closing mark, not part of the name.
+fn read_tag_interior(inside: &str) -> Result<String, RepairError> {
+    let inside = inside.trim();
+    let body = inside.trim_end().trim_end_matches('/').trim_end();
+    let (name, rest) = if body.starts_with('"') || body.starts_with('\'') {
+        let quote = body.chars().next().expect("quote");
+        let quoted = &body[quote.len_utf8()..];
+        let end = closing_quote_index(quoted, quote).ok_or_else(|| {
+            RepairError::Unfixable("xml parameter name quote is not closed".into())
+        })?;
+        let name = &quoted[..end];
+        if name.is_empty() {
+            return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+        }
+        (
+            name.to_string(),
+            quoted[end + quote.len_utf8()..].trim_start(),
+        )
+    } else {
+        let end = body.find(char::is_whitespace).unwrap_or(body.len());
+        let name = &body[..end];
+        if name.is_empty() {
+            return Err(RepairError::Unfixable("xml parameter name is empty".into()));
+        }
+        (name.to_string(), body[end..].trim_start())
+    };
+    skip_quoted_attributes(rest)?;
+    Ok(name)
+}
+
+fn skip_quoted_attributes(mut rest: &str) -> Result<(), RepairError> {
+    rest = rest.trim_start();
+    while !rest.is_empty() {
+        let name_end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            return Err(RepairError::Unfixable(
+                "xml parameter name has trailing text".into(),
+            ));
+        }
+        let after_name = rest[name_end..].trim_start();
+        let Some(after_eq) = after_name.strip_prefix('=') else {
+            return Err(RepairError::Unfixable(
+                "xml parameter name has trailing text".into(),
+            ));
+        };
+        let after_eq = after_eq.trim_start();
+        let Some(quote) = after_eq
+            .chars()
+            .next()
+            .filter(|ch| *ch == '"' || *ch == '\'')
+        else {
+            return Err(RepairError::Unfixable(
+                "xml parameter name has trailing text".into(),
+            ));
+        };
+        let body = &after_eq[quote.len_utf8()..];
+        let Some(end) = closing_quote_index(body, quote) else {
+            return Err(RepairError::Unfixable(
+                "xml parameter tag is not closed".into(),
+            ));
+        };
+        rest = body[end + quote.len_utf8()..].trim_start();
+    }
+    Ok(())
 }
 
 /// Drop the newline a tag usually puts around its body. A single line

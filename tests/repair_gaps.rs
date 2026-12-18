@@ -1282,6 +1282,100 @@ fn neighbor_colon_in_a_value() {
     }
 }
 
+fn xml_shape_reason(raw: &str, name: &str, body: &str, prose: bool) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, repairs } => {
+            let Some(text) = value.get(name).and_then(Value::as_str) else {
+                return Some(format!("{raw} missing {name}"));
+            };
+            if text != body {
+                return Some(format!("{raw} -> {text:?}"));
+            }
+            let noted = repairs
+                .iter()
+                .any(|item| item.detail == "removed trailing prose");
+            if noted != prose {
+                return Some(format!("{raw} prose note {noted}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+fn xml_between_tags_reason(raw: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Unfixable(reason)
+            if reason.contains("trailing text after xml parameters") =>
+        {
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_xml_parameter() {
+    assert_eq!(
+        xml_shape_reason(
+            r#"<parameter name=path note="x">src</parameter>"#,
+            "path",
+            "src",
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        xml_shape_reason(
+            r#"<parameter name="file">a.rs</parameter> thanks"#,
+            "file",
+            "a.rs",
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        xml_between_tags_reason(
+            r#"<parameter name="a">1</parameter> and <parameter name="b">2</parameter>"#
+        ),
+        None
+    );
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn xml_parameter_shapes_keep_the_name(
+        shorthand in proptest::bool::ANY,
+        attribute in proptest::bool::ANY,
+        self_close in proptest::bool::ANY,
+        tail in proptest::bool::ANY,
+        name in "[a-z]{1,4}",
+        body in "[a-z]{1,4}",
+    ) {
+        let attr = if attribute { " note=\"x\"" } else { "" };
+        let raw = if self_close {
+            if shorthand {
+                format!("<parameter=\"{name}\"{attr}/>")
+            } else {
+                format!("<parameter name={name}{attr}/>")
+            }
+        } else if shorthand {
+            format!("<parameter=\"{name}\"{attr}>{body}</parameter>")
+        } else {
+            format!("<parameter name={name}{attr}>{body}</parameter>")
+        };
+        let raw = if tail {
+            format!("{raw} thanks")
+        } else {
+            raw
+        };
+        let expected = if self_close { "" } else { body.as_str() };
+        prop_assert_eq!(xml_shape_reason(&raw, &name, expected, tail), None);
+    }
+}
+
 fn triple_quote_reason(raw: &str, expected: &str) -> Option<String> {
     match repair_json(raw) {
         RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
