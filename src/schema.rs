@@ -2145,9 +2145,12 @@ fn email_ok(text: &str) -> bool {
     !local.is_empty()
         && !domain.is_empty()
         && !local.contains('@')
+        && !domain.contains('@')
         && !local.chars().any(char::is_whitespace)
         && !domain.chars().any(char::is_whitespace)
         && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
 }
 
 fn ipv4_ok(text: &str) -> bool {
@@ -3792,7 +3795,7 @@ fn inline_refs(
         .map(|map| map.keys().cloned().collect())
         .unwrap_or_default();
     for key in keys {
-        if key == "$defs" || key == "definitions" {
+        if is_schema_annotation(&key) {
             continue;
         }
         if let Some(child) = node.as_object_mut().and_then(|map| map.get_mut(&key)) {
@@ -3834,10 +3837,14 @@ fn merged_ref_schema(target: &Value, node: &Map<String, Value>) -> Value {
         merged.extend(outer);
         return Value::Object(merged);
     }
-    outer.insert(
-        "allOf".to_string(),
-        Value::Array(vec![target.clone(), Value::Object(overlap)]),
-    );
+    let mut branches = vec![target.clone(), Value::Object(overlap)];
+    if let Some(sibling) = outer.remove("allOf") {
+        match sibling {
+            Value::Array(items) => branches.extend(items),
+            other => branches.push(other),
+        }
+    }
+    outer.insert("allOf".to_string(), Value::Array(branches));
     Value::Object(outer)
 }
 

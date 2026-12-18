@@ -206,8 +206,10 @@ pub enum RepairError {
 /// empty string.
 /// An unescaped quote inside a string is Ambiguous too.
 /// A Windows path keeps its backslashes, including one inside a sentence.
-/// A final `\` in a string that is not a path is that character, and the
-/// quote after it still closes the string.
+/// A final `\` in a string that is not a path is that character.
+/// An escaped quote in a non-path string stays in the string when the
+/// comma-then-quote or brace ambiguity says a later quote is the closer,
+/// and a final backslash before `}` or before a key stays that character.
 /// A `\n`, `\t`, `\r`, `\b`, or `\f` before that path, or after it when
 /// the following word has no `.`, `\`, or `/`, stays that escape.
 /// A relative path keeps them too, including `src\notes.txt`, `.\notes.txt`,
@@ -581,7 +583,9 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 ///
 /// When the schema property is type string, and not also a number, integer,
 /// or boolean, the rest of the value up to the next key is that string,
-/// including quotes and `&&`.
+/// including quotes and `&&`. A leading number or literal stays a JSON
+/// value only when it is the whole value, and `0x` with no hex digit is
+/// text on a string property.
 ///
 /// A string property named `path`, `file`, `file_path`, `filepath`, or
 /// `path_name` keeps a Windows separator. Another string property keeps a
@@ -10479,5 +10483,379 @@ mod tests {
             }
             other => panic!("expected JSON, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_escaped_quote_before_the_next_field_stays_in_the_string() {
+        match repair_json(r#"{"content":"ends with \", n: "hi"}"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["content"], "ends with \\");
+                assert_eq!(value["n"], "hi");
+            }
+            other => panic!("bare key -> {other:?}"),
+        }
+
+        fn stays_backslash(raw: &str, key: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                    let text = value["a"].as_str().expect("string");
+                    assert!(text.ends_with('\\'), "{raw} -> {text:?}");
+                    assert_eq!(value[key], 1, "{raw} -> {value}");
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+        stays_backslash(r#"{"a":"ends \","n":1}"#, "n");
+        stays_backslash(r#"{"a":"ends \","n1":1}"#, "n1");
+        stays_backslash(r#"{"a":"ends \","_n":1}"#, "_n");
+
+        match repair_json(r#"{"a":"x\",","b":1}"#) {
+            RepairOutcome::Valid(value) => {
+                assert_eq!(value["a"], "x\",");
+                assert_eq!(value["b"], 1);
+            }
+            other => panic!("comma then quote -> {other:?}"),
+        }
+        let preview = preview_args(r#"{"a":"x\",","b":1}"#);
+        assert!(preview.complete, "{preview:?}");
+        assert_eq!(preview.value, Some(json!({"a": "x\",", "b": 1})));
+
+        match repair_json(r#"{"a":"pre\"}}"}"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value["a"], "pre\"}}"),
+            other => panic!("brace ambiguity -> {other:?}"),
+        }
+        match repair_json(r#"{"k":"ends with \"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["k"], "ends with \\");
+            }
+            other => panic!("final backslash -> {other:?}"),
+        }
+        match repair_json(r#"["x\","]"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value, json!(["x\","])),
+            other => panic!("array -> {other:?}"),
+        }
+        assert!(
+            matches!(
+                repair_json(r#"{"a":"C:\",","b":1}"#),
+                RepairOutcome::Unfixable(_)
+            ),
+            "drive prefix"
+        );
+        match repair_json(r#"{"path":"C:\temp\"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["path"], "C:\\temp\\");
+            }
+            other => panic!("path -> {other:?}"),
+        }
+        match repair_json(r#"{"note":"{\"a\":1}"}"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value["note"], "{\"a\":1}"),
+            other => panic!("embedded object -> {other:?}"),
+        }
+        match repair_json(r#"{"a":"say \"hi\"","b":1}"#) {
+            RepairOutcome::Valid(value) => {
+                assert_eq!(value["a"], "say \"hi\"");
+                assert_eq!(value["b"], 1);
+            }
+            other => panic!("quoted hi -> {other:?}"),
+        }
+        match repair_json(r#"{"a":"x\",}"}"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value["a"], "x\",}"),
+            other => panic!("comma then brace -> {other:?}"),
+        }
+        match repair_json(r#"["x\",]"]"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value, json!(["x\",]"])),
+            other => panic!("comma then bracket -> {other:?}"),
+        }
+        match repair_json(r#"{"a":"see \", http://example.com/a"}"#) {
+            RepairOutcome::Valid(value) => {
+                assert_eq!(value["a"], "see \", http://example.com/a");
+            }
+            other => panic!("url after comma -> {other:?}"),
+        }
+        match repair_json(r#"{"a":"see \", C:\\temp"}"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value["a"], "see \", C:\\temp"),
+            other => panic!("drive after comma -> {other:?}"),
+        }
+        match repair_json("{\"a\":\"ends \\\",\"n\"\t:1}") {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["a"], "ends \\");
+                assert_eq!(value["n"], 1);
+            }
+            other => panic!("tab before colon -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_string_phrase_keeps_words_after_a_number() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "note": {"type": "string"},
+                "timeout": {"type": "integer"},
+                "extra": {"type": "integer"}
+            }
+        });
+        let repaired = args("{note: 42 pigeons}", &schema);
+        assert_eq!(repaired.value["note"], "42 pigeons");
+        let repaired = args("{note: true story}", &schema);
+        assert_eq!(repaired.value["note"], "true story");
+        let repaired = args("{note: -3 items}", &schema);
+        assert_eq!(repaired.value["note"], "-3 items");
+        let repaired = args("{note: 42, timeout: 3}", &schema);
+        assert_eq!(repaired.value["note"], 42);
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = args("{note: 42 , timeout: 3}", &schema);
+        assert_eq!(repaired.value["note"], 42);
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = args("{note: 42}", &schema);
+        assert_eq!(repaired.value["note"], 42);
+        let repaired = args("{note: 42,}", &schema);
+        assert_eq!(repaired.value["note"], 42);
+        let repaired = args("{note: 42 timeout: 3, extra: 1}", &schema);
+        assert_eq!(repaired.value["note"], 42);
+        assert_eq!(repaired.value["timeout"], 3);
+        assert_eq!(repaired.value["extra"], 1);
+        let repaired = args("{note: true}", &schema);
+        assert_eq!(repaired.value["note"], true);
+        assert!(matches!(
+            repair_json("{note: 42 pigeons}"),
+            RepairOutcome::Unfixable(_)
+        ));
+    }
+
+    #[test]
+    fn a_bare_0x_without_hex_digits_is_text() {
+        let string_schema = json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "integer"}
+            }
+        });
+        let integer_schema = json!({
+            "type": "object",
+            "properties": {"command": {"type": "integer"}}
+        });
+        let repaired = args("{command: 0xZZ}", &string_schema);
+        assert_eq!(repaired.value["command"], "0xZZ");
+        let repaired = args("{command: 0x}", &string_schema);
+        assert_eq!(repaired.value["command"], "0x");
+        let repaired = args("{command: 0XZZ}", &string_schema);
+        assert_eq!(repaired.value["command"], "0XZZ");
+        let repaired = args("{command: 0x, timeout: 3}", &string_schema);
+        assert_eq!(repaired.value["command"], "0x");
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = args("{command: 0x,}", &string_schema);
+        assert_eq!(repaired.value["command"], "0x");
+        let repaired = args("{command: 0x1G}", &string_schema);
+        assert_eq!(repaired.value["command"], "0x1G");
+        let repaired = args("{command: 0x10}", &string_schema);
+        assert_eq!(repaired.value["command"], "0x10");
+        let repaired = args("{command: 0x10 go}", &string_schema);
+        assert_eq!(repaired.value["command"], "0x10 go");
+        let repaired = args("{command: 0x10}", &integer_schema);
+        assert_eq!(repaired.value["command"], 16);
+        assert!(matches!(
+            repair_json("{command: 0x}"),
+            RepairOutcome::Unfixable(_)
+        ));
+    }
+
+    #[test]
+    fn a_sibling_allof_survives_an_overlapping_keyword() {
+        let schema = json!({
+            "$defs": {"Num": {"type": "number", "maximum": 5}},
+            "$ref": "#/$defs/Num",
+            "allOf": [{"minimum": 0}],
+            "maximum": 10
+        });
+        let expanded = schema::schema_with_local_refs(&schema).expect("inline");
+        let branches = expanded
+            .get("allOf")
+            .and_then(Value::as_array)
+            .expect("allOf");
+        assert!(
+            branches
+                .iter()
+                .any(|branch| branch.get("minimum") == Some(&json!(0))),
+            "{expanded}"
+        );
+        assert!(
+            branches
+                .iter()
+                .any(|branch| branch.get("maximum") == Some(&json!(5))),
+            "{expanded}"
+        );
+        let err = normalize(&json!("-1"), &schema).expect_err("string -1");
+        assert!(matches!(err, RepairError::Ambiguous(_)), "{err}");
+        assert!(err.to_string().contains("bounds"), "{err}");
+        assert_eq!(normalize(&json!("0"), &schema).expect("0").value, 0);
+        assert_eq!(normalize(&json!("3"), &schema).expect("3").value, 3);
+        let err = normalize(&json!("8"), &schema).expect_err("8");
+        assert!(err.to_string().contains("bounds"), "{err}");
+        assert_eq!(
+            normalize(&json!(-1), &schema).expect("number -1").value,
+            json!(-1)
+        );
+
+        let direct = json!({
+            "$defs": {"Num": {"type": "number", "maximum": 5}},
+            "$ref": "#/$defs/Num",
+            "minimum": 0,
+            "maximum": 10
+        });
+        let err = normalize(&json!("-1"), &direct).expect_err("direct minimum");
+        assert!(err.to_string().contains("bounds"), "{err}");
+
+        let neighbor = json!({
+            "$defs": {"Num": {"type": "number", "maximum": 5}},
+            "$dynamicRef": "#/$defs/Num",
+            "allOf": [{"minimum": 0, "multipleOf": 2}],
+            "maximum": 10
+        });
+        let err = normalize(&json!("3"), &neighbor).expect_err("multiple");
+        assert!(err.to_string().contains("multiple"), "{err}");
+        assert_eq!(normalize(&json!("4"), &neighbor).expect("4").value, 4);
+        let err = normalize(&json!("-2"), &neighbor).expect_err("negative");
+        assert!(err.to_string().contains("bounds"), "{err}");
+
+        let positive = json!({"$dynamicRef": "#positive"});
+        assert_eq!(
+            normalize(&json!("5"), &positive).expect("anchor").value,
+            "5"
+        );
+        let remote = json!({"$ref": "https://example.com/other.json"});
+        let err = normalize(&json!("1"), &remote).expect_err("remote");
+        assert_eq!(err.to_string(), "remote ref was not evaluated");
+        assert!(!err.to_string().contains("example.com"));
+    }
+
+    #[test]
+    fn an_email_needs_one_at_sign() {
+        let email = json!({"type": "string", "format": "email"});
+        for text in ["a@b.co", "A@B.CO"] {
+            assert_eq!(normalize(&json!(text), &email).expect(text).value, text);
+        }
+        for text in [
+            "a@b@c.com",
+            "a@b.co.",
+            "a@.b.co",
+            "not-an-email",
+            "a@b",
+            "@b.co",
+        ] {
+            let err = normalize(&json!(text), &email).expect_err(text);
+            assert!(
+                err.to_string().contains("value does not match format"),
+                "{text} {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_slash_is_not_a_path() {
+        for raw in [
+            r#"{"a":1} Note: "n/a""#,
+            r#"{"a":1} Note: "a\\b""#,
+            r#"{"a":1} Note: "/notes.txt""#,
+            r#"{"a":1} Note: "hello""#,
+            r#"{"a":1} www.example.com"#,
+        ] {
+            assert!(
+                matches!(repair_json(raw), RepairOutcome::Unfixable(_)),
+                "{raw}"
+            );
+        }
+        match repair_json(r#"{"a":1} file.txt"#) {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value["a"], 1);
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail == "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("file.txt -> {other:?}"),
+        }
+        match repair_json(r#"{"path":"a.rs"} C:\src\a.rs"#) {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value["path"], "a.rs");
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.detail == "removed trailing prose"),
+                    "{repairs:?}"
+                );
+            }
+            other => panic!("drive -> {other:?}"),
+        }
+        for raw in [
+            r#"{"a":1} Note: "https://example.com/a""#,
+            r#"{"a":1} Note: "//server/share""#,
+        ] {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, repairs } => {
+                    assert_eq!(value["a"], 1, "{raw} -> {value}");
+                    assert!(
+                        repairs
+                            .iter()
+                            .any(|item| item.detail == "removed trailing prose"),
+                        "{raw} {repairs:?}"
+                    );
+                }
+                other => panic!("{raw} -> {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_ref_in_an_annotation_is_not_evaluated() {
+        let examples = json!({
+            "type": "integer",
+            "examples": [{"$ref": "https://review.example/s.json"}]
+        });
+        assert_eq!(
+            normalize(&json!("1"), &examples).expect("examples").value,
+            1
+        );
+
+        let default_ref = json!({
+            "type": "integer",
+            "default": {"$dynamicRef": "https://example.com/d.json"}
+        });
+        assert_eq!(
+            normalize(&json!("1"), &default_ref).expect("default").value,
+            1
+        );
+
+        let properties = json!({
+            "type": "object",
+            "properties": {"n": {"$ref": "https://example.com/n.json"}}
+        });
+        let err = normalize(&json!({"n": 1}), &properties).expect_err("properties");
+        assert_eq!(err.to_string(), "remote ref was not evaluated");
+        assert!(!err.to_string().contains("example.com"));
+
+        let defs = json!({
+            "type": "integer",
+            "$defs": {"Num": {"$ref": "https://example.com/n.json"}}
+        });
+        assert_eq!(normalize(&json!("1"), &defs).expect("defs").value, 1);
+        let definitions = json!({
+            "type": "integer",
+            "definitions": {"Num": {"$ref": "https://example.com/n.json"}}
+        });
+        assert_eq!(
+            normalize(&json!("1"), &definitions)
+                .expect("definitions")
+                .value,
+            1
+        );
+
+        let remote = json!({"$ref": "https://example.com/other.json"});
+        let err = normalize(&json!("1"), &remote).expect_err("remote");
+        assert_eq!(err.to_string(), "remote ref was not evaluated");
+        assert!(!err.to_string().contains("example.com"));
     }
 }

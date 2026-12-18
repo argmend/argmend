@@ -1388,13 +1388,20 @@ pub(crate) fn pass_string_backslashes(raw: &str) -> BackslashPass {
 fn take_string_body(chars: &[char], open: usize) -> (usize, Vec<char>) {
     let mut body = Vec::new();
     let mut index = open + 1;
+    // One forward cursor for later unescaped quotes. A later `\"` in this
+    // string does not reread characters already scanned.
+    let mut later = LaterQuote {
+        index: open + 1,
+        escaped: false,
+        found: None,
+    };
     while index < chars.len() {
         if chars[index] == '\\' {
             if index + 1 >= chars.len() {
                 body.push('\\');
                 return (chars.len(), body);
             }
-            if chars[index + 1] == '"' && backslash_quote_closes(chars, &body, index) {
+            if chars[index + 1] == '"' && backslash_quote_closes(chars, &body, index, &mut later) {
                 body.push('\\');
                 return (index + 1, body);
             }
@@ -1412,6 +1419,42 @@ fn take_string_body(chars: &[char], open: usize) -> (usize, Vec<char>) {
     (index, body)
 }
 
+/// The farthest index already scanned, and the unescaped quote found there.
+struct LaterQuote {
+    index: usize,
+    escaped: bool,
+    found: Option<usize>,
+}
+
+impl LaterQuote {
+    fn first_after(&mut self, chars: &[char], from: usize) -> Option<usize> {
+        if self.found.is_some_and(|found| found >= from) {
+            return self.found;
+        }
+        while self.index < chars.len() {
+            let at = self.index;
+            let ch = chars[at];
+            if self.escaped {
+                self.escaped = false;
+                self.index += 1;
+                continue;
+            }
+            if ch == '\\' {
+                self.escaped = true;
+                self.index += 1;
+                continue;
+            }
+            self.index += 1;
+            if ch == '"' && at >= from {
+                self.found = Some(at);
+                return Some(at);
+            }
+        }
+        self.found = None;
+        None
+    }
+}
+
 /// A `\"` at the end of a drive or UNC path is the separator, then the
 /// closer. An escaped quote inside the string stays an escaped quote,
 /// including when the text after it is `}` or a comma.
@@ -1419,9 +1462,16 @@ fn path_backslash_closes(chars: &[char], body: &[char], backslash: usize) -> boo
     could_be_path_prefix(body) && quote_ends_the_string(chars, backslash + 2)
 }
 
-/// `\"` closes a non-path string when the next character ends that string.
+/// `\"` closes a non-path string when the next non-space character ends it.
 /// A colon stays inside the text, so `{\"a\":1}` is not cut at `\":\"`.
-fn backslash_quote_closes(chars: &[char], body: &[char], backslash: usize) -> bool {
+/// A comma then a quote closes only when that quote starts a key.
+/// `}` or `]` closes when no later unescaped quote starts a key.
+fn backslash_quote_closes(
+    chars: &[char],
+    body: &[char],
+    backslash: usize,
+    later: &mut LaterQuote,
+) -> bool {
     if path_backslash_closes(chars, body, backslash) {
         return true;
     }
@@ -1429,7 +1479,69 @@ fn backslash_quote_closes(chars: &[char], body: &[char], backslash: usize) -> bo
     if after < chars.len() && chars[after] == ':' {
         return false;
     }
-    quote_ends_the_string(chars, backslash + 2)
+    if after >= chars.len() {
+        return true;
+    }
+    match chars[after] {
+        ',' => comma_after_escaped_quote_closes(chars, after, later),
+        '}' | ']' => brace_after_escaped_quote_closes(chars, after, later),
+        _ => false,
+    }
+}
+
+/// A comma then a bare key closes immediately.
+/// A comma then `}` or `]` uses the same later-quote check as a bare brace,
+/// so `{"a":"x\",}"}` keeps the brace inside the string.
+/// A comma then `"` closes only when that quote is a key.
+fn comma_after_escaped_quote_closes(chars: &[char], comma: usize, later: &mut LaterQuote) -> bool {
+    let next = skip_ascii_ws(chars, comma + 1);
+    if next >= chars.len() {
+        return true;
+    }
+    if matches!(chars[next], '}' | ']') {
+        return brace_after_escaped_quote_closes(chars, next, later);
+    }
+    if chars[next] == '"' {
+        return quote_starts_key(chars, next);
+    }
+    bare_key_at(chars, next)
+}
+
+/// Walk only to the first unescaped quote after `}` or `]`.
+fn brace_after_escaped_quote_closes(chars: &[char], brace: usize, later: &mut LaterQuote) -> bool {
+    match later.first_after(chars, brace + 1) {
+        None => true,
+        Some(quote) => quote_starts_key(chars, quote),
+    }
+}
+
+/// `"name"` or `"_n"` with optional ASCII spaces, then `:`.
+fn quote_starts_key(chars: &[char], quote: usize) -> bool {
+    if chars.get(quote) != Some(&'"') {
+        return false;
+    }
+    let mut index = quote + 1;
+    let Some(first) = chars.get(index).copied() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    index += 1;
+    while chars
+        .get(index)
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+    {
+        index += 1;
+    }
+    if chars.get(index) != Some(&'"') {
+        return false;
+    }
+    index += 1;
+    while chars.get(index).is_some_and(|ch| ch.is_ascii_whitespace()) {
+        index += 1;
+    }
+    chars.get(index) == Some(&':')
 }
 
 fn could_be_path_prefix(body: &[char]) -> bool {
@@ -4174,22 +4286,66 @@ fn integer_seconds_property(types: &[&str]) -> bool {
 }
 
 fn take_string_phrase(value: &str) -> (String, &str) {
-    if let Some(after) = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-    {
-        if !after.starts_with(|ch: char| ch.is_ascii_hexdigit()) {
-            return (value[..2].to_string(), &value[2..]);
-        }
-        let end = phrase_end(value);
+    if value.starts_with("0x") || value.starts_with("0X") {
+        let end = end_before_lone_comma(value, phrase_end(value));
         return (json_quote(value[..end].trim_end()), &value[end..]);
     }
-    if starts_finished_value(value) {
+    if starts_finished_value(value) && finished_value_is_whole(value) {
         let end = finished_value_len(value);
         return (value[..end].to_string(), &value[end..]);
     }
     let end = phrase_end(value);
     (json_quote(value[..end].trim_end()), &value[end..])
+}
+
+/// A digit, a minus then a digit, or true/false/null/True/False/None is a
+/// JSON value only when the text after it ends the value.
+fn finished_value_is_whole(value: &str) -> bool {
+    match value.as_bytes().first() {
+        Some(b'"' | b'\'' | b'{' | b'[') => true,
+        _ => {
+            let end = finished_value_len(value);
+            value_remainder_is_closed(skip_ascii_space(&value[end..]))
+        }
+    }
+}
+
+/// A comma that `phrase_end` kept only because `}` or `]` follows it is
+/// the object's separator, not part of a `0x` token.
+fn end_before_lone_comma(value: &str, end: usize) -> usize {
+    let text = value[..end].trim_end();
+    let Some(stripped) = text.strip_suffix(',') else {
+        return end;
+    };
+    stripped.trim_end().len()
+}
+
+fn skip_ascii_space(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    &text[index..]
+}
+
+fn value_remainder_is_closed(rest: &str) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    match rest.as_bytes()[0] {
+        b'}' | b']' => true,
+        b',' => {
+            let after = skip_ascii_space(&rest[1..]);
+            after.is_empty()
+                || matches!(after.as_bytes().first(), Some(b'}' | b']'))
+                || next_token_is_key(after)
+        }
+        _ => {
+            let chars: Vec<(usize, char)> = rest.char_indices().collect();
+            key_starts_at(&chars, 0)
+        }
+    }
 }
 
 fn take_integer_seconds(value: &str) -> (String, &str) {

@@ -1630,9 +1630,19 @@ proptest! {
 
     #[test]
     fn a_bad_ipv4_octet_is_rejected(octet in 0u16..300u16) {
-        let text = format!("999.1.1.{octet}");
-        prop_assert_eq!(ipv4_reason(&text, true), None);
+        let text = format!("1.2.3.{octet}");
+        let bad = !(0..=255).contains(&octet);
+        prop_assert_eq!(ipv4_reason(&text, bad), None);
     }
+}
+
+#[test]
+fn ipv4_accepts_the_ends_of_the_octet_range() {
+    assert_eq!(ipv4_reason("1.2.3.0", false), None);
+    assert_eq!(ipv4_reason("1.2.3.255", false), None);
+    assert_eq!(ipv4_reason("1.2.3.256", true), None);
+    assert_eq!(ipv4_reason("1.2.3.01", true), None);
+    assert_eq!(ipv4_reason("01.2.3.4", true), None);
 }
 
 fn triple_quote_reason(raw: &str, expected: &str) -> Option<String> {
@@ -1857,5 +1867,200 @@ proptest! {
     #[test]
     fn a_truncated_object_keeps_the_last_number(col in 0i64..32) {
         prop_assert_eq!(preview_truncated_reason(col), None);
+    }
+}
+
+fn escaped_quote_before_key(prefix: &str, key: &str) -> Option<String> {
+    let raw = format!(r#"{{"a":"{prefix}\",","{key}":1}}"#);
+    let expected = format!("{prefix}\",");
+    match repair_json(&raw) {
+        RepairOutcome::Valid(value) => {
+            if value.get("a").and_then(Value::as_str) != Some(expected.as_str()) {
+                return Some(format!("{raw} a -> {value}"));
+            }
+            if value.get(key) != Some(&json!(1)) {
+                return Some(format!("{raw} {key} -> {value}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn an_escaped_quote_before_a_key_stays(
+        prefix in "[A-Za-z]{0,6}",
+        key in "[a-z]{1,3}",
+    ) {
+        prop_assume!(key != "a");
+        prop_assert_eq!(escaped_quote_before_key(&prefix, &key), None);
+    }
+}
+
+fn leading_number_phrase(word: &str) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "note": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let phrase = format!("{{note: 42 {word}}}");
+    let number = "{note: 42, timeout: 3}";
+    let expected = format!("42 {word}");
+    let phrase_value = repair_args(&RepairRequest::new("tool", &phrase, Some(&schema)));
+    let number_value = repair_args(&RepairRequest::new("tool", number, Some(&schema)));
+    match (phrase_value, number_value) {
+        (Ok(phrase_value), Ok(number_value)) => {
+            if phrase_value.value.get("note").and_then(Value::as_str) != Some(expected.as_str()) {
+                return Some(format!("{phrase} -> {}", phrase_value.value));
+            }
+            if number_value.value.get("note") != Some(&json!(42))
+                || number_value.value.get("timeout") != Some(&json!(3))
+            {
+                return Some(format!("{number} -> {}", number_value.value));
+            }
+            None
+        }
+        other => Some(format!("{word} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_leading_number_is_a_phrase_until_the_next_key(word in "[a-z]{3,6}") {
+        prop_assume!(word != "timeout");
+        prop_assert_eq!(leading_number_phrase(&word), None);
+    }
+}
+
+fn non_hex_prefix(suffix: &str) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {"command": {"type": "string"}}
+    });
+    for prefix in ["0x", "0X"] {
+        let raw = format!("{{command: {prefix}{suffix}}}");
+        let expected = format!("{prefix}{suffix}");
+        match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+            Ok(repaired)
+                if repaired.value.get("command").and_then(Value::as_str)
+                    == Some(expected.as_str()) => {}
+            other => return Some(format!("{raw} -> {other:?}")),
+        }
+    }
+    None
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_non_hex_0x_prefix_is_a_phrase(suffix in "[G-Z]{1,3}") {
+        prop_assert_eq!(non_hex_prefix(&suffix), None);
+    }
+}
+
+fn sibling_minimum_inside_allof(bound: i64) -> Option<String> {
+    let schema = json!({
+        "$defs": {"Num": {"type": "number", "maximum": 100}},
+        "$ref": "#/$defs/Num",
+        "allOf": [{"minimum": bound}],
+        "maximum": 100
+    });
+    let at = bound.to_string();
+    let below = (bound - 1).to_string();
+    match normalize(&json!(at), &schema) {
+        Ok(repaired) if repaired.value == json!(bound) => {}
+        other => return Some(format!("bound {bound} -> {other:?}")),
+    }
+    match normalize(&json!(below), &schema) {
+        Err(err) if err.to_string().contains("bounds") => None,
+        other => Some(format!("below {below} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_sibling_minimum_inside_allof_is_applied(bound in 1i64..30) {
+        prop_assert_eq!(sibling_minimum_inside_allof(bound), None);
+    }
+}
+
+fn email_one_at(local: &str, label: &str) -> Option<String> {
+    let schema = json!({"type": "string", "format": "email"});
+    let ok = format!("{local}@{label}.co");
+    let bad = format!("{local}@{label}@{label}.co");
+    match normalize(&json!(ok), &schema) {
+        Ok(repaired) if repaired.value == ok => {}
+        other => return Some(format!("{ok} -> {other:?}")),
+    }
+    match normalize(&json!(bad), &schema) {
+        Err(err) if err.to_string().contains("value does not match format") => None,
+        other => Some(format!("{bad} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn an_email_domain_has_one_at_sign(local in "[a-z]{1,4}", label in "[a-z]{1,4}") {
+        prop_assert_eq!(email_one_at(&local, &label), None);
+    }
+}
+
+fn non_path_slash(word: &str) -> Option<String> {
+    let bare = format!(r#"{{"a":1}} Note: "n/{word}""#);
+    if !matches!(repair_json(&bare), RepairOutcome::Unfixable(_)) {
+        return Some(format!("{bare} was repaired"));
+    }
+    let url = format!(r#"{{"a":1}} Note: "https://{word}.example/a""#);
+    match repair_json(&url) {
+        RepairOutcome::Repaired { value, repairs }
+            if value.get("a") == Some(&json!(1))
+                && repairs
+                    .iter()
+                    .any(|item| item.detail == "removed trailing prose") =>
+        {
+            None
+        }
+        other => Some(format!("{url} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_non_path_slash_stays_unfixable(word in "[a-z]{1,3}") {
+        prop_assert_eq!(non_path_slash(&word), None);
+    }
+}
+
+fn example_remote_ref(label: &str) -> Option<String> {
+    let schema = json!({
+        "type": "integer",
+        "examples": [{"$ref": format!("https://{label}.example/s.json")}]
+    });
+    match normalize(&json!("1"), &schema) {
+        Ok(repaired) if repaired.value == json!(1) => None,
+        other => Some(format!("{label} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn an_example_remote_ref_does_not_fail_normalize(label in "[a-z]{1,4}") {
+        prop_assert_eq!(example_remote_ref(&label), None);
     }
 }
