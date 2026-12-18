@@ -205,7 +205,7 @@ pub enum RepairError {
 /// `..\temp\a.txt`, and `\notes.txt`.
 /// Non-ASCII whitespace inside an unquoted path stays in the path.
 /// U+3000 does not become U+0020.
-/// A JSON escape after a one-letter label, such as `Q:\n` or `Q:\n\n`, stays that escape.
+/// A JSON escape after a one-letter label, such as `Q:\n` or `Q:\n\n`, stays that escape when the token has no later `.`, `\`, or `/`.
 /// An unquoted drive path is one string. A `{...}` inside that path
 /// stays there. The `}` that closes the surrounding object is not that closer
 /// when the `{` in the path has no closer of its own.
@@ -543,8 +543,8 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
     let Some(schema) = schema else {
         return Ok(Value::Object(serde_json::Map::new()));
     };
-    let schema = schema::resolve_schema(schema)?;
-    let types = schema_types(schema);
+    let owned = schema::schema_with_local_refs(schema)?;
+    let types = schema_types(&owned);
     if types.is_empty() {
         return Ok(Value::Object(serde_json::Map::new()));
     }
@@ -3500,12 +3500,11 @@ mod tests {
             RepairOutcome::Valid(value) => assert_eq!(value["msg"], "line\nbreak"),
             other => panic!("real newline -> {other:?}"),
         }
-        match repair_json(r#"{"prompt":"Q:\nWhat is it?\nA:\nIt is."}"#) {
-            RepairOutcome::Valid(value) => {
-                assert_eq!(value["prompt"], "Q:\nWhat is it?\nA:\nIt is.");
-            }
-            other => panic!("one-letter label before a newline -> {other:?}"),
-        }
+        one_path(
+            r#"{"prompt":"Q:\nWhat is it?\nA:\nIt is."}"#,
+            "prompt",
+            "Q:\\nWhat is it?\\nA:\\nIt is.",
+        );
         match repair_json(r#"{"note":"Plan B:\n- step"}"#) {
             RepairOutcome::Valid(value) => assert_eq!(value["note"], "Plan B:\n- step"),
             other => panic!("label before a newline and a dash -> {other:?}"),
@@ -9246,6 +9245,186 @@ mod tests {
             repair_json(r#"{"a": "+1"}"#),
             RepairOutcome::Valid(_)
         ));
+    }
+
+    #[test]
+    fn quoted_uppercase_after_a_short_escape_keeps_a_later_separator() {
+        match repair_json(r#"{"note":"C:\nWork\file.txt"}"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["note"], "C:\\nWork\\file.txt");
+            }
+            other => panic!("quoted drive -> {other:?}"),
+        }
+        match repair_json(r#"{note: C:\nWork\file.txt}"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["note"], "C:\\nWork\\file.txt");
+            }
+            other => panic!("unquoted drive -> {other:?}"),
+        }
+        match repair_json(r#"{"note":"Q:\nWhat"}"#) {
+            RepairOutcome::Valid(value) => assert_eq!(value["note"], "Q:\nWhat"),
+            other => panic!("quoted label -> {other:?}"),
+        }
+    }
+
+    #[test]
+    fn relative_path_with_a_space_keeps_the_backslash() {
+        fn text(raw: &str) -> String {
+            match repair_json(raw) {
+                RepairOutcome::Valid(value) | RepairOutcome::Repaired { value, .. } => {
+                    value["path"].as_str().expect("path").to_string()
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        assert_eq!(text(r#"{"path":"src\new file.txt"}"#), "src\\new file.txt");
+        assert_eq!(text(r#"{path: src\new file.txt}"#), "src\\new file.txt");
+        assert_eq!(
+            text(r#"{"path":"src\temp file.txt"}"#),
+            "src\\temp file.txt"
+        );
+        assert_eq!(text(r#"{"path":".\new file.txt"}"#), ".\\new file.txt");
+        assert_eq!(text(r#"{"path":"src\notes.txt"}"#), "src\\notes.txt");
+        assert_eq!(text(r#"{"path":"src\bin\tool.exe"}"#), "src\\bin\\tool.exe");
+    }
+
+    #[test]
+    fn path_key_does_not_treat_a_bare_drive_prefix_as_separators() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}}
+        });
+        let hello = json!({"path": "C: hello\n"});
+        assert_eq!(
+            normalize(&hello, &schema).expect("hello").value["path"],
+            "C: hello\n"
+        );
+        let label = json!({"path": "Q:\nWhat"});
+        assert_eq!(
+            normalize(&label, &schema).expect("label").value["path"],
+            "Q:\nWhat"
+        );
+        let dotted = json!({"path": "C:\nWhat.txt"});
+        assert_eq!(
+            normalize(&dotted, &schema).expect("dotted").value["path"],
+            "C:\\nWhat.txt"
+        );
+    }
+
+    #[test]
+    fn parameters_wrapper_checks_a_typed_pattern() {
+        let inner = json!({"type": "string", "pattern": "^a$"});
+        let err = normalize(&json!("b"), &inner).expect_err("inner pattern");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let wrapped = json!({"name": "t", "parameters": inner});
+        let err = normalize(&json!("b"), &wrapped).expect_err("parameters wrapper");
+        assert!(
+            err.to_string().contains("value does not match pattern"),
+            "{err}"
+        );
+        let kept = normalize(&json!("a"), &wrapped).expect("match");
+        assert_eq!(kept.value, "a");
+    }
+
+    #[test]
+    fn false_if_schema_selects_else() {
+        let schema = json!({
+            "if": false,
+            "then": {"const": 1},
+            "else": {"type": "integer"}
+        });
+        let repaired = normalize(&json!("2"), &schema).expect("else");
+        assert_eq!(repaired.value, 2);
+    }
+
+    #[test]
+    fn path_alias_keeps_windows_separators() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}}
+        });
+        let aliased = json!({"file": "C:\nWhat.txt"});
+        let repaired = normalize(&aliased, &schema).expect("alias");
+        assert_eq!(repaired.value["path"], "C:\\nWhat.txt");
+        assert!(repaired.value.get("file").is_none());
+
+        let direct = json!({"path": "C:\nWhat.txt"});
+        assert_eq!(
+            normalize(&direct, &schema).expect("direct").value["path"],
+            "C:\\nWhat.txt"
+        );
+
+        let both = json!({"file": "C:\nWhat.txt", "path": "C:\nWhat.txt"});
+        let repaired = normalize(&both, &schema).expect("agree");
+        assert_eq!(repaired.value["path"], "C:\\nWhat.txt");
+        assert!(repaired.value.get("file").is_none());
+    }
+
+    #[test]
+    fn else_boolean_runs_when_integer_coercion_does_not_change_the_value() {
+        let schema = json!({
+            "type": "integer",
+            "if": {"type": "string", "pattern": "^a"},
+            "else": {"type": "boolean"}
+        });
+        let repaired = normalize(&json!("true"), &schema).expect("else boolean");
+        assert_eq!(repaired.value, true);
+
+        let bound = json!({
+            "type": "integer",
+            "if": {"type": "string", "pattern": "^a"},
+            "else": {"maximum": 100}
+        });
+        let repaired = normalize(&json!("9"), &bound).expect("coerce wins");
+        assert_eq!(repaired.value, 9);
+    }
+
+    #[test]
+    fn local_ref_resolves_an_array_index() {
+        let prefix = json!({
+            "$defs": {"tuple": {"prefixItems": [{"type": "integer"}]}},
+            "$ref": "#/$defs/tuple/prefixItems/0"
+        });
+        assert_eq!(normalize(&json!("1"), &prefix).expect("prefix").value, 1);
+
+        let items = json!({
+            "$defs": {"tuple": {"items": [{"type": "integer"}]}},
+            "$ref": "#/$defs/tuple/items/0"
+        });
+        assert_eq!(normalize(&json!("4"), &items).expect("items").value, 4);
+
+        let named = json!({
+            "$defs": {"num": {"type": "integer"}},
+            "$ref": "#/$defs/num"
+        });
+        assert_eq!(normalize(&json!("5"), &named).expect("object").value, 5);
+
+        let tilde = json!({
+            "$defs": {"a/b": {"type": "integer"}},
+            "$ref": "#/$defs/a~1b"
+        });
+        assert_eq!(normalize(&json!("6"), &tilde).expect("tilde").value, 6);
+
+        let percent = json!({
+            "$defs": {"a/b": {"type": "integer"}},
+            "$ref": "#/$defs/a%2Fb"
+        });
+        assert_eq!(normalize(&json!("7"), &percent).expect("percent").value, 7);
+    }
+
+    #[test]
+    fn blank_input_inlines_a_local_array_ref() {
+        let schema = json!({
+            "$ref": "#/$defs/items",
+            "$defs": {"items": {"type": "array"}}
+        });
+        let repaired =
+            repair_args(&RepairRequest::new("list", "  ", Some(&schema))).expect("blank array");
+        assert_eq!(repaired.value, json!([]));
     }
 
     #[test]

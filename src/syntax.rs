@@ -1589,7 +1589,9 @@ fn is_drive_path_body(body: &[char]) -> bool {
     {
         return false;
     }
-    if body[2] == '\\' && is_short_escape(body, 2) && !short_escape_continues_path(body, 2) {
+    // Same remainder rule as an unquoted drive: a later `.`, `\`, or `/`
+    // is a path even when the letter after `\n` is uppercase.
+    if body[2] == '\\' && is_short_escape(body, 2) && !unquoted_short_escape_is_path(body, 2) {
         return false;
     }
     true
@@ -1657,9 +1659,9 @@ fn lone_drive_path_end(body: &[char], index: usize) -> Option<usize> {
     if body.get(index + 2) != Some(&'\\') || body.get(index + 3) == Some(&'\\') {
         return None;
     }
-    // `\n` after `Q:` is a newline, including `\n\n`. `\n` after `C:` is
-    // a path only when a filename continues, as in `C:\new` or `C:\n\file`.
-    if is_short_escape(body, index + 2) && !short_escape_continues_path(body, index + 2) {
+    // `\n` after `Q:` is a newline, including `\n\n`. A later `.`, `\`, or
+    // `/` is still a path, as in `C:\nWork\file.txt`.
+    if is_short_escape(body, index + 2) && !unquoted_short_escape_is_path(body, index + 2) {
         return None;
     }
     let mut end = index + 3;
@@ -2219,25 +2221,51 @@ fn is_relative_path_body(body: &[char]) -> bool {
     relative_quoted_end(body, 0) == Some(body.len())
 }
 
-/// A decoded string whose JSON short escape was a Windows separator.
-/// A drive letter and a UNC prefix are checked before substitution.
-/// A relative path is checked after each control is put back as `\`.
+/// A decoded string whose controls stand in for a JSON escape.
+/// Each control is written back as that escape (`\n`, `\t`, `\r`, `\b`,
+/// `\f`) first, so the drive rule still sees the letter. A bare `X:` prefix
+/// is not a drive. The text is a path only when it is then a drive path, a
+/// real UNC path, or a relative path.
 pub(crate) fn path_controls_are_separators(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() >= 2 && chars[0].is_ascii_alphabetic() && chars[1] == ':' {
-        return true;
+    let expanded = expand_controls_to_escapes(text);
+    expanded_drive_is_path(&expanded)
+        || expanded_unc_is_path(&expanded)
+        || is_relative_path_body(&expanded)
+}
+
+fn expand_controls_to_escapes(text: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.extend(['\\', 'n']),
+            '\r' => out.extend(['\\', 'r']),
+            '\t' => out.extend(['\\', 't']),
+            '\u{0008}' => out.extend(['\\', 'b']),
+            '\u{000c}' => out.extend(['\\', 'f']),
+            other => out.push(other),
+        }
     }
-    if chars.len() >= 2 && chars[0] == '\\' && chars[1] == '\\' {
-        return true;
+    out
+}
+
+/// `C:\nWhat.txt` is a drive. `Q:\nWhat` and `C: hello` are not.
+fn expanded_drive_is_path(body: &[char]) -> bool {
+    if body.len() < 3
+        || !body[0].is_ascii_alphabetic()
+        || body[1] != ':'
+        || (body[2] != '\\' && body[2] != '/')
+    {
+        return false;
     }
-    let substituted: Vec<char> = chars
-        .into_iter()
-        .map(|ch| match ch {
-            '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}' => '\\',
-            other => other,
-        })
-        .collect();
-    is_relative_path_body(&substituted)
+    if body[2] == '\\' && is_short_escape(body, 2) {
+        return unquoted_short_escape_is_path(body, 2);
+    }
+    true
+}
+
+/// `\\server\share`, `\\?\`, and `\\.\`. Two backslashes alone are not.
+fn expanded_unc_is_path(body: &[char]) -> bool {
+    body.len() >= 3 && body[0] == '\\' && body[1] == '\\' && is_unc_prefix_char(body[2])
 }
 
 fn embedded_relative_mask(body: &[char]) -> Vec<bool> {
@@ -2291,6 +2319,11 @@ fn relative_span_end(body: &[char], index: usize, quoted: bool) -> Option<usize>
     if span.is_empty() || !span.contains(&'\\') {
         return None;
     }
+    // `src\new file.txt` stops at the space before the extension is visible.
+    // Once a backslash is in the token, spaces, commas, and braces belong
+    // to the path. The dot-prefix or extension is judged on that full span.
+    let end = consume_unquoted_path(body, index).max(end);
+    let span = body.get(index..end)?;
     // `.\notes` and `src\notes.txt` are paths. A leading `\u0041` is an
     // escape, not a file name. `\notes.txt` still has an extension.
     if dot_relative_prefix(body, index) || has_extension_after_slash(span) {

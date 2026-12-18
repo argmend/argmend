@@ -122,13 +122,14 @@ fn normalize_child(
         Value::Bool(true) => return Ok((value.clone(), Vec::new())),
         _ => {}
     }
+    // A tool wrapper stores the schema under `parameters`. A node that
+    // already has a schema keyword is the schema, so that key is left alone.
+    // A typed pattern on that inner object is checked here, not only `if`.
+    let schema = schema_view(schema);
     pattern_mismatch(schema, value)?;
     // A compile failure under `not` or `contains` is an error on both the
     // unchanged path and a path that would otherwise coerce.
     invalid_applicator_pattern(schema)?;
-    // A tool wrapper stores the schema under `parameters`. A node that
-    // already has a schema keyword is the schema, so that key is left alone.
-    let schema = schema_view(schema);
     let (next, rewrites) = normalize_known(value, schema, options)?;
     // `if_then_else` cannot put a probe error in `Ok(None)`. An unchanged
     // string still has to be checked, including when `then` and `else`
@@ -523,10 +524,11 @@ fn dependent_object_schemas(schema: &Value) -> Vec<(&str, &Value)> {
 /// When `if` matches, apply `then`. Otherwise apply `else`.
 /// The `then` result must still match `if`.
 /// A refusing `if` probe does not match, so `else` still runs.
-/// A typed pattern miss is that refusal when `else` is present, so `else`
-/// runs and an outer non-string type can still coerce. The miss is an
-/// error only when `else` is absent and the value is still a string after
-/// that coercion. `Ok(None)` does not carry the error. The second look is
+/// A typed pattern miss with `else` runs that arm when the outer type does
+/// not rewrite the value. A non-string type that does rewrite wins, so
+/// `else` does not replace that coercion. The miss is an error only when
+/// `else` is absent and the value is still a string after that coercion.
+/// `Ok(None)` does not carry the error. The second look is
 /// [`deferred_if_pattern`] in [`normalize_child`]. This function returns
 /// before the probe when `then` and `else` are both absent.
 /// An invalid pattern (`pattern was not evaluated`) is an error when the
@@ -601,7 +603,7 @@ fn if_then_else(
             }
             Ok(Some((next, rewrites)))
         }
-        IfProbe::Pattern(err) => match pattern_probe_action(schema, &err) {
+        IfProbe::Pattern(err) => match pattern_probe_action(schema, value, &err) {
             IfPattern::Error => Err(err),
             IfPattern::Coerce => Ok(None),
             IfPattern::ElseArm => apply_else(value, schema, else_schema, options),
@@ -622,13 +624,18 @@ enum IfPattern {
     ElseArm,
 }
 
-/// A compiled miss with `else` runs that arm. A non-string outer type
-/// coerces first, so `else` does not replace that coercion. Any other
-/// pattern result is an error. An invalid pattern does not select `else`.
-fn pattern_probe_action(schema: &Value, err: &RepairError) -> IfPattern {
+/// A compiled miss with `else` runs that arm when the outer type does not
+/// rewrite the value. A non-string outer type that does rewrite wins, so
+/// `else` does not replace that coercion. Any other pattern result is an
+/// error. An invalid pattern does not select `else`.
+fn pattern_probe_action(schema: &Value, value: &Value, err: &RepairError) -> IfPattern {
     let types = schema_type_names(schema);
     if !types.is_empty() && !types.contains(&"string") {
-        return IfPattern::Coerce;
+        let mut rewrites = Vec::new();
+        let coerced = coerce(value, schema, &mut rewrites);
+        if coerced != *value || !rewrites.is_empty() {
+            return IfPattern::Coerce;
+        }
     }
     if schema.get("else").is_some() && is_pattern_miss(err) {
         return IfPattern::ElseArm;
@@ -1900,6 +1907,11 @@ fn constraint_failure(schema: &Value, value: &Value) -> Option<&'static str> {
 /// dependent names, string length, property names, `not`, numeric bounds,
 /// `multipleOf`, `uniqueItems`, `contains`, and size limits.
 fn branch_accepts(schema: &Value, value: &Value) -> bool {
+    match schema {
+        Value::Bool(true) => return true,
+        Value::Bool(false) => return false,
+        _ => {}
+    }
     if value.is_string() && unchecked_string_keyword(schema) {
         return false;
     }
@@ -2533,7 +2545,8 @@ fn normalize_object(
                 if let Some(canonical) = normalized_alias_side(obj, &out, target, props, options)? {
                     let alias = match props.get(target) {
                         Some(prop_schema) => {
-                            normalize_child(val, prop_schema, options)
+                            let current = restored_path_value(target, val, prop_schema);
+                            normalize_child(&current, prop_schema, options)
                                 .map_err(|err| prefix_property_error(key, err))?
                                 .0
                         }
@@ -2554,7 +2567,14 @@ fn normalize_object(
                     unknown.push((key.clone(), val.clone()));
                     continue;
                 };
-                let (next, mut more) = normalize_child(val, prop_schema, options)
+                let current = restored_path_value(target, val, prop_schema);
+                if current != *val {
+                    rewrites.push(rewrite(
+                        RewriteKind::Syntax,
+                        "kept windows path backslashes".into(),
+                    ));
+                }
+                let (next, mut more) = normalize_child(&current, prop_schema, options)
                     .map_err(|err| prefix_property_error(key, err))?;
                 place_pointer(&mut more, &pointer_token(key));
                 rewrites.extend(more);
@@ -2638,7 +2658,8 @@ fn normalized_alias_side(
         let Some(prop_schema) = props.get(target) else {
             return Ok(Some(raw.clone()));
         };
-        let (value, _) = normalize_child(raw, prop_schema, options)
+        let current = restored_path_value(target, raw, prop_schema);
+        let (value, _) = normalize_child(&current, prop_schema, options)
             .map_err(|err| prefix_property_error(target, err))?;
         return Ok(Some(value));
     }
@@ -2888,6 +2909,15 @@ fn looks_like_json_schema(schema: &Value) -> bool {
 
 pub(crate) fn resolve_schema(schema: &Value) -> Result<&Value, RepairError> {
     Ok(tool_schema(schema)?.unwrap_or(schema))
+}
+
+/// [`resolve_schema`], then [`schema_view`], then local `$ref` inlining.
+/// Blank input reads `type` from this value, so a root `#/$defs` ref is
+/// visible before the empty object or array is chosen.
+pub(crate) fn schema_with_local_refs(schema: &Value) -> Result<Value, RepairError> {
+    let resolved = resolve_schema(schema)?;
+    let viewed = schema_view(resolved);
+    Ok(inline_local_refs(viewed, schema))
 }
 
 pub(crate) fn schema_view(schema: &Value) -> &Value {
@@ -3416,10 +3446,62 @@ fn local_def<'a>(root: &'a Value, resolved: &'a Value, reference: &str) -> Optio
     }
     let mut node = root.get(bucket).or_else(|| resolved.get(bucket))?;
     for segment in rest.split('/') {
-        let key = segment.replace("~1", "/").replace("~0", "~");
-        node = node.get(&key)?;
+        // Percent-decode first, then `~1` and `~0`, per JSON Pointer.
+        let decoded = percent_decode_pointer(segment)?;
+        let key = decoded.replace("~1", "/").replace("~0", "~");
+        node = pointer_child(node, &key)?;
     }
     Some(node)
+}
+
+fn percent_decode_pointer(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(hi) = bytes.get(index + 1).copied().and_then(hex_nibble)
+            && let Some(lo) = bytes.get(index + 2).copied().and_then(hex_nibble)
+        {
+            out.push((hi << 4) | lo);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn pointer_child<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+    match node {
+        Value::Array(items) => {
+            let index = decimal_index(key)?;
+            items.get(index)
+        }
+        Value::Object(map) => map.get(key),
+        _ => None,
+    }
+}
+
+/// JSON Pointer array index: digits, with no leading zero except `0`.
+fn decimal_index(key: &str) -> Option<usize> {
+    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    key.parse().ok()
 }
 
 fn property_is_string(schema: &Value) -> bool {
