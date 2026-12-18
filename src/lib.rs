@@ -2321,9 +2321,16 @@ mod tests {
                 "content": {"type": "string", "x-aliases": ["text"]}
             }
         });
-        let err =
-            normalize(&json!({"content": "a", "text": "b"}), &disagree).expect_err("disagree");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err}");
+        let repaired = normalize(&json!({"content": "a", "text": "b"}), &disagree).expect("drop");
+        assert_eq!(repaired.value["content"], "a");
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "dropped alias text"),
+            "{:?}",
+            repaired.rewrites
+        );
         let repaired = normalize(&json!({"content": "a", "text": "a"}), &disagree).expect("same");
         assert_eq!(repaired.value, json!({"content": "a"}));
         assert!(
@@ -2369,8 +2376,16 @@ mod tests {
                 repaired.rewrites
             );
         }
-        let err = normalize(&json!({"content": "1", "text": "2"}), &schema).expect_err("differ");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err}");
+        let repaired = normalize(&json!({"content": "1", "text": "2"}), &schema).expect("differ");
+        assert_eq!(repaired.value["content"], 1);
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "dropped alias text"),
+            "{:?}",
+            repaired.rewrites
+        );
 
         let repaired = normalize(&json!({"text": "1"}), &schema).expect("alias");
         assert_eq!(repaired.value, json!({"content": 1}));
@@ -9954,6 +9969,72 @@ mod tests {
         let boolean = json!({"type": "boolean"});
         let repaired = normalize(&json!("TRUE"), &boolean).expect("true");
         assert_eq!(repaired.value, true);
+    }
+
+    fn path_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}}
+        })
+    }
+
+    #[test]
+    fn filepath_alias_matches_any_ascii_case() {
+        let schema = path_schema();
+        for key in ["filepath", "filePath", "FilePath", "FILEPATH"] {
+            let repaired = normalize(&json!({key: "a.rs"}), &schema).expect(key);
+            assert_eq!(repaired.value["path"], "a.rs", "{key}");
+            assert!(
+                repaired
+                    .rewrites
+                    .iter()
+                    .any(|item| item.detail == format!("renamed {key} to path")),
+                "{key} {:?}",
+                repaired.rewrites
+            );
+        }
+    }
+
+    #[test]
+    fn filename_pathname_and_file_hyphen_path_rename_to_path() {
+        let schema = path_schema();
+        for key in ["filename", "pathName", "file-path"] {
+            let repaired = normalize(&json!({key: "a.rs"}), &schema).expect(key);
+            assert_eq!(repaired.value["path"], "a.rs", "{key}");
+        }
+        for key in ["fileName", "cmd", "text"] {
+            let repaired = normalize(&json!({key: "a.rs"}), &schema).expect(key);
+            assert_eq!(repaired.value[key], "a.rs", "{key}");
+            assert!(repaired.value.get("path").is_none(), "{key}");
+        }
+        let two = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "file": {"type": "string"}
+            }
+        });
+        let err = normalize(&json!({"filepath": "a.rs"}), &two).expect_err("two paths");
+        assert!(matches!(err, RepairError::Ambiguous(_)), "{err}");
+    }
+
+    #[test]
+    fn a_disagreeing_alias_keeps_the_canonical_key() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"}
+            }
+        });
+        let repaired = normalize(&json!({"path": "a.rs", "file": "b.rs"}), &schema).expect("drop");
+        assert_eq!(repaired.value["path"], "a.rs");
+        assert!(repaired.value.get("file").is_none());
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "dropped alias file")
+        );
     }
 
     #[test]

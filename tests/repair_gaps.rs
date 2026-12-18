@@ -1533,6 +1533,53 @@ proptest! {
     }
 }
 
+fn path_fold_reason(key: &str, renamed: bool) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}}
+    });
+    let value = json!({key: "a.rs"});
+    match normalize(&value, &schema) {
+        Ok(repaired) => {
+            if renamed {
+                if repaired.value.get("path").and_then(Value::as_str) != Some("a.rs") {
+                    return Some(format!("{key} -> {}", repaired.value));
+                }
+                return None;
+            }
+            if repaired.value.get(key).and_then(Value::as_str) != Some("a.rs") {
+                return Some(format!("{key} renamed {}", repaired.value));
+            }
+            None
+        }
+        Err(err) => Some(format!("{key} -> {err}")),
+    }
+}
+
+#[test]
+fn neighbor_path_fold() {
+    assert_eq!(path_fold_reason("File-Path", true), None);
+    assert_eq!(path_fold_reason("fileName", false), None);
+    assert_eq!(path_fold_reason("cmd", false), None);
+    let two = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "file": {"type": "string"}
+        }
+    });
+    assert!(normalize(&json!({"filepath": "a.rs"}), &two).is_err());
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_folded_path_key_renames_to_path(key in "File-Path|FILEPATH|pathName|filename") {
+        prop_assert_eq!(path_fold_reason(&key, true), None);
+    }
+}
+
 fn triple_quote_reason(raw: &str, expected: &str) -> Option<String> {
     match repair_json(raw) {
         RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {

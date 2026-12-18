@@ -123,7 +123,7 @@ A string enum folds ASCII case when exactly one member matches, and two members 
 
 ## Path names and aliases
 
-These names rename to the one matching path property in the schema: `path`, `file`, `file_path`, `filepath`, and `path_name`.
+These names rename to the one matching path property in the schema: `path`, `file`, `file_path`, `filepath`, `path_name`, and `filename`. Those names match in any ASCII case, so `filePath` renames to the one path property. `filename`, `pathName`, and `file-path` rename to the one path property, same as `filepath`.
 
 `{"file": "a.rs"}` against a `path` string property becomes `{"path": "a.rs"}`. The rewrite kind is `Alias`, and the note is `renamed file to path`.
 
@@ -133,7 +133,7 @@ That rename is refused, and the result is ambiguous, when:
 - a key that matches one `patternProperties` pattern uses that schema. A key that matches none is an ordinary unknown key. The result stays ambiguous when the pattern does not compile, or when the key is also a path alias. An alias key that matches a direct pattern stays ambiguous even when both schemas are `type: string`
 - the key matches more than one property
 
-`x-aliases` adds names for one property. A `content` property with `"x-aliases": ["text"]` turns `{"text": "hi"}` into `{"content": "hi"}`. The note is `renamed text to content`. The same three refusals apply. The alias and the real key with different values are also ambiguous.
+`x-aliases` adds names for one property. A `content` property with `"x-aliases": ["text"]` turns `{"text": "hi"}` into `{"content": "hi"}`. The note is `renamed text to content`. The same three refusals apply. The canonical key wins, and the alias is dropped.
 
 An unquoted `\\?\`, `\\.\`, `//server/`, or `//?/` path is quoted as one string, and `//` without a later slash is still a comment.
 

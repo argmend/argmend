@@ -13,7 +13,14 @@ use serde_json::{Map, Value};
 
 use crate::{RepairError, RepairOptions, Repaired, Rewrite, RewriteKind};
 
-const PATH_KEYS: &[&str] = &["path", "file", "file_path", "filepath", "path_name"];
+const PATH_KEYS: &[&str] = &[
+    "path",
+    "file",
+    "file_path",
+    "filepath",
+    "path_name",
+    "filename",
+];
 
 /// Arrays and objects nested deeper than this are refused.
 /// `serde_json` uses the same number when it parses a string.
@@ -2539,8 +2546,8 @@ fn normalize_object(
                 if let Some(reason) = blocked {
                     return Err(RepairError::Ambiguous(reason));
                 }
-                if PATH_KEYS.contains(&key.as_str())
-                    && PATH_KEYS.contains(&target)
+                if is_path_alias_key(key)
+                    && is_path_alias_key(target)
                     && applicator_names_property(schema, key)
                 {
                     return Err(RepairError::Ambiguous(format!(
@@ -2561,9 +2568,8 @@ fn normalize_object(
                         None => val.clone(),
                     };
                     if !values_equivalent(&alias, &canonical) {
-                        return Err(RepairError::Ambiguous(format!(
-                            "'{key}' and '{target}' are both set and disagree"
-                        )));
+                        rewrites.push(rewrite(RewriteKind::Alias, format!("dropped alias {key}")));
+                        continue;
                     }
                     rewrites.push(rewrite(
                         RewriteKind::Alias,
@@ -2693,9 +2699,9 @@ fn alias_target<'a>(
         .filter(|(_, prop)| property_lists_alias(prop, key))
         .map(|(name, _)| name.as_str())
         .collect();
-    if targets.is_empty() && PATH_KEYS.contains(&key) {
+    if targets.is_empty() && is_path_alias_key(key) {
         for name in props.keys() {
-            if PATH_KEYS.contains(&name.as_str()) {
+            if is_path_alias_key(name) {
                 targets.push(name.as_str());
             }
         }
@@ -2732,6 +2738,27 @@ fn applicator_names_property(schema: &Value, key: &str) -> bool {
         mention_applicator(sub, &mut mentioned);
     }
     mentioned.contains(key)
+}
+
+/// ASCII case, `_` versus `-`, and a lowercase-to-uppercase boundary.
+fn path_alias_fold(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let mut out = String::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == '-' || *ch == '_' {
+            out.push('_');
+            continue;
+        }
+        if ch.is_ascii_uppercase() && index > 0 && chars[index - 1].is_ascii_lowercase() {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+fn is_path_alias_key(key: &str) -> bool {
+    PATH_KEYS.contains(&path_alias_fold(key).as_str())
 }
 
 fn property_lists_alias(prop: &Value, key: &str) -> bool {
