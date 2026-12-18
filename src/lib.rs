@@ -1157,6 +1157,35 @@ mod tests {
     }
 
     #[test]
+    fn xml_name_attribute_keeps_a_later_greater_than() {
+        match repair_json(r#"<parameter name="path" note="a>b">hello</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "hello", "{value}");
+            }
+            other => panic!("greater-than in a later attribute -> {other:?}"),
+        }
+        match repair_json(r#"<parameter name="path" note="x">hello</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "hello", "{value}");
+            }
+            other => panic!("extra attribute -> {other:?}"),
+        }
+        match repair_json(r#"<parameter name="path">a>b</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "a>b", "{value}");
+            }
+            other => panic!("greater-than in the body -> {other:?}"),
+        }
+        assert!(
+            matches!(
+                repair_json(r#"<parameter="path" note="a>b">hello</parameter>"#),
+                RepairOutcome::Unfixable(_)
+            ),
+            "shorthand trailing text stays unfixable"
+        );
+    }
+
+    #[test]
     fn xml_quoted_parameter_shorthand_drops_the_quotes() {
         let double = repair_json(r#"<parameter="dirPath">src</parameter>"#);
         let single = repair_json("<parameter='dirPath'>src</parameter>");
