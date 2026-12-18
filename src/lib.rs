@@ -298,76 +298,61 @@ pub struct ArgumentPreview {
 /// `[1, 2, 3]` with `complete: false`. That partial value must not be
 /// passed to a tool. An unclosed string has no value and does not panic.
 /// A complete string keeps a Windows separator that [`repair_json`] would keep.
+/// A number that is the last character is included in that partial value.
+/// [`repair_json`] still returns [`RepairOutcome::Unfixable`] for that text.
 /// JSON whitespace still counts as complete. A no-break space around
 /// the value does not. Two different values for one key leave the
 /// preview value absent, including when the object is still truncated
 /// or trailing prose follows it. That preview is not complete.
 pub fn preview_args(raw: &str) -> ArgumentPreview {
-    if let Ok(value) = serde_json::from_str::<Value>(raw) {
-        if matches!(
-            syntax::duplicate_key_notes(raw),
-            Err(RepairError::Ambiguous(_))
-        ) {
-            return ArgumentPreview {
-                value: None,
-                complete: false,
-            };
-        }
-        let passed = syntax::pass_string_backslashes(raw);
-        if passed.text != raw
-            && let Ok(fixed) = serde_json::from_str::<Value>(&passed.text)
-        {
-            return ArgumentPreview {
-                value: Some(fixed),
-                complete: true,
-            };
-        }
-        return ArgumentPreview {
-            value: Some(value),
-            complete: true,
-        };
+    let passed = syntax::pass_string_backslashes(raw);
+    if let Some(preview) = parsed_preview(&passed.text, true) {
+        return preview;
     }
     // `trim` also drops U+00A0. That text is not JSON yet.
-    if let Ok(value) = serde_json::from_str::<Value>(raw.trim()) {
-        if matches!(
-            syntax::duplicate_key_notes(raw.trim()),
-            Err(RepairError::Ambiguous(_))
-        ) {
-            return ArgumentPreview {
-                value: None,
-                complete: false,
-            };
-        }
-        return ArgumentPreview {
-            value: Some(value),
-            complete: false,
-        };
+    let trimmed = passed.text.trim();
+    if trimmed != passed.text
+        && let Some(preview) = parsed_preview(trimmed, false)
+    {
+        return preview;
     }
-    let padded = format!("{}\n", raw.trim_end());
+    let padded = format!("{}\n", passed.text.trim_end());
     if let Some(closed) = salvage::close_truncated(&padded) {
         let text = closed.text.trim();
-        if let Ok(value) = serde_json::from_str::<Value>(text) {
-            // Closing the stack can make duplicate keys look like JSON.
-            // serde_json keeps the last one. Disagreeing values stay absent.
-            if matches!(
-                syntax::duplicate_key_notes(text),
-                Err(RepairError::Ambiguous(_))
-            ) {
-                return ArgumentPreview {
-                    value: None,
-                    complete: false,
-                };
-            }
-            return ArgumentPreview {
-                value: Some(value),
-                complete: false,
-            };
+        if let Some(preview) = parsed_preview(text, false) {
+            return preview;
+        }
+        if let Ok(staged) = syntax::apply_stages(&closed.text, true)
+            && let Some(preview) = parsed_preview(&staged.text, false)
+        {
+            return preview;
         }
     }
     ArgumentPreview {
         value: None,
         complete: false,
     }
+}
+
+fn parsed_preview(text: &str, complete: bool) -> Option<ArgumentPreview> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return None;
+    };
+    // Closing the stack can make duplicate keys look like JSON.
+    // serde_json keeps the last one. Disagreeing values stay absent.
+    if matches!(
+        syntax::duplicate_key_notes(text),
+        Err(RepairError::Ambiguous(_))
+    ) {
+        return Some(ArgumentPreview {
+            value: None,
+            complete: false,
+        });
+    }
+    Some(ArgumentPreview {
+        value: Some(value),
+        complete,
+    })
 }
 
 fn salvage_value(raw: &str, options: RepairOptions) -> Result<(Value, Vec<Rewrite>), RepairError> {
@@ -826,6 +811,18 @@ mod tests {
         let nbsp = preview_args("\u{00a0}{\"a\":1}");
         assert!(!nbsp.complete, "{nbsp:?}");
         assert_eq!(nbsp.value, Some(json!({"a": 1})));
+
+        let cut = "{path: \"a.rs\", line: 12";
+        assert!(matches!(repair_json(cut), RepairOutcome::Unfixable(_)));
+        let partial = preview_args(cut);
+        assert!(!partial.complete, "{partial:?}");
+        assert_eq!(partial.value, Some(json!({"path": "a.rs", "line": 12})));
+
+        let spaced = "{path: \"a.rs\", line: 12 ";
+        assert!(matches!(
+            repair_json(spaced),
+            RepairOutcome::Repaired { .. } | RepairOutcome::Valid(_)
+        ));
     }
 
     #[test]
@@ -5265,6 +5262,13 @@ mod tests {
         let open = preview_args(r#"{"path":"C:\dir\a^\notes"#);
         assert!(open.value.is_none());
         assert!(!open.complete);
+
+        let command = preview_args(r#"{"command":"dir C:\Windows\System32\cmd.exe"}"#);
+        assert!(command.complete, "{command:?}");
+        assert_eq!(
+            command.value.expect("command")["command"],
+            "dir C:\\Windows\\System32\\cmd.exe"
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use argmend::{RepairOutcome, RepairRequest, normalize, repair_args, repair_json};
+use argmend::{RepairOutcome, RepairRequest, normalize, preview_args, repair_args, repair_json};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -1791,5 +1791,52 @@ proptest! {
     #[test]
     fn a_sibling_minimum_uses_the_bounds_sentence(minimum in 2i64..34) {
         prop_assert_eq!(sibling_minimum_reason(minimum), None);
+    }
+}
+
+fn preview_truncated_reason(col: i64) -> Option<String> {
+    let raw = format!("{{path: \"a.rs\", line: 12, col: {col}");
+    let preview = preview_args(&raw);
+    if preview.complete {
+        return Some(format!("{raw} was complete"));
+    }
+    let Some(value) = preview.value else {
+        return Some(format!("{raw} had no value"));
+    };
+    if value.get("path").and_then(Value::as_str) != Some("a.rs")
+        || value.get("line") != Some(&json!(12))
+        || value.get("col") != Some(&json!(col))
+    {
+        return Some(format!("{raw} -> {value}"));
+    }
+    if !matches!(repair_json(&raw), RepairOutcome::Unfixable(_)) {
+        return Some(format!("{raw} was repaired"));
+    }
+    None
+}
+
+#[test]
+fn neighbor_preview_path_and_trailing_number() {
+    assert_eq!(preview_truncated_reason(3), None);
+    let closed = r#"{"path":"D:\data\a.txt"}"#;
+    let preview = preview_args(closed);
+    assert!(preview.complete, "{preview:?}");
+    match repair_json(closed) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            assert_eq!(preview.value.as_ref(), Some(&value));
+        }
+        other => panic!("{other:?}"),
+    }
+    let open = preview_args(r#"{"path":"C:\dir\a^\notes"#);
+    assert!(open.value.is_none());
+    assert!(!open.complete);
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_truncated_object_keeps_the_last_number(col in 0i64..32) {
+        prop_assert_eq!(preview_truncated_reason(col), None);
     }
 }
