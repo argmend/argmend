@@ -221,6 +221,7 @@ pub enum RepairError {
 /// quoted UNC path, so a later `\n`, `\t`, `\b`, `\f`, `\r`, or `\u`
 /// stays text. A caret immediately after a root `\n`, `\t`, `\b`, `\f`, or
 /// `\r` stays in the file name too. `Q:\nWhat` stays a newline.
+/// `\n` inside `"""` is a newline.
 /// `<`, `>`, a backtick, `|`, an en dash, an em dash, a middle dot, an
 /// ellipsis, a euro sign, a yen sign, and an ideographic space stay in a
 /// drive or UNC path, so a later `\n` stays text. A UNC path keeps both

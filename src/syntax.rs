@@ -1134,7 +1134,16 @@ pub(crate) fn fix_triple_quotes(s: &str) -> String {
             // Extract the content between triple quotes and JSON-escape it.
             let content = &after_open[..end];
             out.push('"');
-            for ch in content.chars() {
+            let chars: Vec<char> = content.chars().collect();
+            let mut index = 0;
+            while index < chars.len() {
+                let ch = chars[index];
+                if ch == '\\' && matches!(chars.get(index + 1), Some('n' | 't' | 'r' | 'b' | 'f')) {
+                    out.push('\\');
+                    out.push(chars[index + 1]);
+                    index += 2;
+                    continue;
+                }
                 match ch {
                     '"' => out.push_str("\\\""),
                     '\\' => out.push_str("\\\\"),
@@ -1143,6 +1152,7 @@ pub(crate) fn fix_triple_quotes(s: &str) -> String {
                     '\t' => out.push_str("\\t"),
                     _ => out.push(ch),
                 }
+                index += 1;
             }
             out.push('"');
             rest = &after_open[end + 3..];
@@ -5305,7 +5315,8 @@ mod tests {
     fn fix_triple_quotes_basic() {
         let input = r#"{"content": """hello\nworld"""}"#;
         let out = fix_triple_quotes(input);
-        assert_eq!(out, r#"{"content": "hello\\nworld"}"#);
+        let value: serde_json::Value = serde_json::from_str(&out).expect("parse");
+        assert_eq!(value["content"], "hello\nworld");
     }
 
     #[test]

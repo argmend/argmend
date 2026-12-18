@@ -1282,6 +1282,49 @@ fn neighbor_colon_in_a_value() {
     }
 }
 
+fn triple_quote_reason(raw: &str, expected: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            let Some(text) = value.get("content").and_then(Value::as_str) else {
+                return Some(format!("{raw} has no content"));
+            };
+            if text != expected {
+                return Some(format!("{raw} -> {text:?}"));
+            }
+            None
+        }
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_triple_quote_escape() {
+    assert_eq!(
+        triple_quote_reason(r#"{"content": """hello\tworld"""}"#, "hello\tworld"),
+        None
+    );
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_triple_quoted_escape_is_the_control(letter in "[ntrbf]") {
+        let control = match letter.as_str() {
+            "n" => "\n",
+            "t" => "\t",
+            "r" => "\r",
+            "b" => "\u{0008}",
+            "f" => "\u{000c}",
+            _ => "",
+        };
+        prop_assert_ne!(control, "");
+        let raw = format!("{{\"content\": \"\"\"hello\\{letter}world\"\"\"}}");
+        let expected = format!("hello{control}world");
+        prop_assert_eq!(triple_quote_reason(&raw, &expected), None);
+    }
+}
+
 fn final_backslash_reason(raw: &str) -> Option<String> {
     match repair_json(raw) {
         RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
