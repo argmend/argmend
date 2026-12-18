@@ -72,7 +72,7 @@ A Windows path whose backslash was a JSON escape is a `Repaired` result. An unqu
 - a word before a markdown fence
 - a `<tool_call>` tag around the value
 
-A fence that starts the input is unwrapped. Text after one object or array is removed: `{"a": 1}` followed by `Done.` is repaired, and the note is `removed trailing prose`. A hostname or a filename, such as `www.example.com`, stays unfixable. `//` after a port stays in the URL. `//` and `/*` inside a `"""` or `'''` triple-quoted string stay. `0x10` inside an unquoted path stays `0x10`. A caret in a filename, such as `a^b.txt`, stays in the path. A bare `0x10` still becomes 16.
+A fence that starts the input is unwrapped when the only text after it is empty, a comment, or a sentence. A second JSON value after that fence stays unfixable. Text after one object or array is removed: `{"a": 1}` followed by `Done.` is repaired, and the note is `removed trailing prose`. A one-element array of a string keeps that tail, so `[TODO] fix it` stays unfixable. A hostname or a dotted name, such as `www.example.com` or `file.txt`, stays unfixable. A word with no dot is still removed. `//` after a port stays in the URL. `//` and `/*` inside a `"""` or `'''` triple-quoted string stay. `0x10` inside an unquoted path stays `0x10`. A caret in a filename, such as `a^b.txt`, stays in the path. A bare `0x10` still becomes 16.
 
 `leading_prose` extracts one object or array from a prefix, a word before a fence, or a `<tool_call>` tag. It stays off. `Here {"a":1} {"b":2}` stays unfixable. See [Turning a repair off](#turning-a-repair-off).
 
@@ -167,7 +167,7 @@ fn main() {
 
 `Ok` from `repair_args` means Argmend produced JSON. It does not mean the schema accepts that JSON. Validate the value before you run the tool.
 
-A pure local `#/$defs` or `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`, are not. A typed string `pattern` on that schema object is an error when the text does not match. `propertyNames.pattern` uses that same match. A name that misses it is an error. `propertyNames.format` stays `propertyNames format was not evaluated`. `format` and the content keywords are not evaluated.
+A pure local `#/$defs` or `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`, are not. A typed string `pattern` on that schema object is an error when the text does not match. `propertyNames.pattern` is checked when a value is rewritten. A rewritten name that misses it is an error. An unchanged value keeps a name that misses the pattern. `propertyNames.format` stays `propertyNames format was not evaluated`. `format` and the content keywords are not evaluated.
 
 A `format` or content-keyword failure stays in place when nothing else was rewritten. A `pattern` mismatch does not.
 

@@ -226,12 +226,17 @@ pub enum RepairError {
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
 /// unquoted path stay. A bare `0x10` still becomes 16.
 /// A sentence after one object or array is removed, as in `{"a": 1}`
-/// followed by `Done.`. A hostname, a filename, a UNC path, a root path
-/// such as `\notes.txt`, a relative path such as `./notes.txt`, and a
+/// followed by `Done.`. A one-element array of a string keeps that tail,
+/// so `[TODO] fix it` stays unfixable. A dotted name such as `file.txt`
+/// or `www.example.com` is not that sentence. A word with no dot, such as
+/// `Makefile`, is still removed. A UNC path, a root path such as
+/// `\notes.txt`, a relative path such as `./notes.txt`, and a
 /// single-quoted string are not that sentence.
 /// The same sentence before the value, as in
 /// `Here is the call: {"a": 1}`, stays unfixable. A markdown fence that
-/// starts the input is unwrapped. A word before that fence stays unfixable.
+/// starts the input is unwrapped when the only text after it is empty,
+/// a comment, or a sentence. A second JSON value after that fence stays
+/// unfixable. A word before that fence stays unfixable.
 /// A `<tool_call>` tag around the value stays unfixable. A second JSON value
 /// stays unfixable. [`repair_json_with`] can take one object or array after
 /// that prose or tag. Two JSON values are still not guessed. A string or a
@@ -836,6 +841,17 @@ mod tests {
             }
             other => panic!("expected Repaired, got {other:?}"),
         }
+        assert!(
+            matches!(
+                repair_json("[\"hello\"] Done."),
+                RepairOutcome::Unfixable(_)
+            ),
+            "a one-element string array keeps the tail"
+        );
+        match repair_json("{\"a\": 1} Makefile") {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["a"], 1),
+            other => panic!("a word with no dot is prose -> {other:?}"),
+        }
         assert!(matches!(
             repair_json("{\"a\":1}{\"b\":2}"),
             RepairOutcome::Unfixable(_)
@@ -1154,6 +1170,63 @@ mod tests {
             }
             other => panic!("expected both repaired, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn xml_name_attribute_keeps_a_later_greater_than() {
+        match repair_json(r#"<parameter name="path" note="a>b">hello</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "hello", "{value}");
+            }
+            other => panic!("greater-than in a later attribute -> {other:?}"),
+        }
+        match repair_json(r#"<parameter name="path" note="x">hello</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "hello", "{value}");
+            }
+            other => panic!("extra attribute -> {other:?}"),
+        }
+        match repair_json(r#"<parameter name="path">a>b</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "a>b", "{value}");
+            }
+            other => panic!("greater-than in the body -> {other:?}"),
+        }
+        assert!(
+            matches!(
+                repair_json(r#"<parameter="path" note="a>b">hello</parameter>"#),
+                RepairOutcome::Unfixable(_)
+            ),
+            "shorthand trailing text stays unfixable"
+        );
+        match repair_json("<parameter name='path' note='a>b'>hello</parameter>") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "hello", "{value}");
+            }
+            other => panic!("single-quoted attribute -> {other:?}"),
+        }
+        match repair_json(
+            r#"<parameter name="path" note="a>b">hello</parameter><parameter name="n">1</parameter>"#,
+        ) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "hello", "{value}");
+                assert_eq!(value["n"], "1", "{value}");
+            }
+            other => panic!("second parameter after a quoted greater-than -> {other:?}"),
+        }
+        match repair_json(r#"<parameter name="a>b">hello</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["a>b"], "hello", "{value}");
+            }
+            other => panic!("greater-than inside the name -> {other:?}"),
+        }
+        assert!(
+            matches!(
+                repair_json(r#"<parameter name="path" note="ab>hello</parameter>"#),
+                RepairOutcome::Unfixable(_)
+            ),
+            "an unclosed attribute quote does not slice the value"
+        );
     }
 
     #[test]
@@ -1570,9 +1643,10 @@ mod tests {
         assert_eq!(note.pointer.as_deref(), Some("/a"));
 
         let err = normalize(&json!({"a": "9"}), &schema).expect_err("bound");
-        let text = err.to_string();
-        assert!(text.contains("/a"), "{text}");
-        assert!(text.contains("outside the schema bounds"), "{text}");
+        assert_eq!(
+            err.to_string(),
+            "/a: coerced value is outside the schema bounds"
+        );
     }
 
     #[test]
@@ -2280,7 +2354,10 @@ mod tests {
             "additionalProperties": false
         });
         let err = normalize(&json!({"z": "50", "a": "1"}), &late).expect_err("alias first");
-        assert!(err.to_string().contains("/z"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "/z: coerced value is outside the schema bounds"
+        );
         let err = normalize(&json!({"text": "50"}), &schema).expect_err("alias");
         assert!(err.to_string().contains("/text"), "{err}");
     }
@@ -2545,7 +2622,7 @@ mod tests {
             repaired
                 .rewrites
                 .iter()
-                .any(|item| { item.kind == RewriteKind::Empty && item.detail.contains("[]") })
+                .any(|item| item.kind == RewriteKind::Empty && item.detail == "empty input is []")
         );
 
         let text = json!({"type": "string"});
@@ -3109,7 +3186,7 @@ mod tests {
             repaired
                 .rewrites
                 .iter()
-                .any(|rewrite| rewrite.detail.contains("{}"))
+                .any(|rewrite| rewrite.detail == "empty input is {}")
         );
 
         let array = json!({"type": "array"});
@@ -7468,9 +7545,10 @@ mod tests {
             }
         });
         let err = normalize(&json!({"n": "9"}), &property_any).expect_err("property anyOf");
-        let text = err.to_string();
-        assert!(text.contains("/n"), "{err}");
-        assert!(text.contains("outside the schema bounds"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "/n: coerced value is outside the schema bounds"
+        );
         let repaired = normalize(&json!({"n": "2"}), &property_any).expect("property anyOf inside");
         assert_eq!(repaired.value["n"], 2);
 

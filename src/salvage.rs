@@ -471,6 +471,41 @@ fn unquote_shorthand_name(raw_name: &str) -> Result<String, RepairError> {
     Ok(name.to_string())
 }
 
+/// Byte index of the tag `>` after a `name=` value.
+/// A `>` inside a later quoted attribute is not the closer.
+fn tag_closer_after_name(after_name: &str) -> Result<usize, RepairError> {
+    let mut rest = after_name;
+    let mut offset = 0;
+    while !rest.is_empty() {
+        let Some(index) = rest.find(['"', '\'']) else {
+            return rest
+                .find('>')
+                .map(|gt| offset + gt)
+                .ok_or_else(|| RepairError::Unfixable("xml parameter tag is not closed".into()));
+        };
+        if let Some(gt) = rest[..index].find('>') {
+            return Ok(offset + gt);
+        }
+        let Some(quote) = rest[index..].chars().next() else {
+            return Err(RepairError::Unfixable(
+                "xml parameter tag is not closed".into(),
+            ));
+        };
+        let body = &rest[index + quote.len_utf8()..];
+        let Some(end) = closing_quote_index(body, quote) else {
+            return Err(RepairError::Unfixable(
+                "xml parameter tag is not closed".into(),
+            ));
+        };
+        let step = index + quote.len_utf8() + end + quote.len_utf8();
+        offset += step;
+        rest = &rest[step..];
+    }
+    Err(RepairError::Unfixable(
+        "xml parameter tag is not closed".into(),
+    ))
+}
+
 fn parameter_name(after: &str) -> Result<(String, &str), RepairError> {
     let after = after.trim_start();
     if let Some(rest) = after.strip_prefix('=') {
@@ -501,9 +536,7 @@ fn parameter_name(after: &str) -> Result<(String, &str), RepairError> {
         return Err(RepairError::Unfixable("xml parameter name is empty".into()));
     }
     let after_name = &rest[end + 1..];
-    let gt = after_name
-        .find('>')
-        .ok_or_else(|| RepairError::Unfixable("xml parameter tag is not closed".into()))?;
+    let gt = tag_closer_after_name(after_name)?;
     Ok((name.to_string(), &after_name[gt + 1..]))
 }
 
