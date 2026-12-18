@@ -431,7 +431,7 @@ fn salvage_value(raw: &str, options: RepairOptions) -> Result<(Value, Vec<Rewrit
         }
     }
 
-    match salvage::xml_parameters(&body)? {
+    match salvage::xml_parameters(&body, options)? {
         Some((value, more)) => {
             prefix.extend(more);
             prefix.push(note(RewriteKind::XmlParameters, "read xml parameters"));
@@ -581,7 +581,9 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// error. A string is not parsed again when the schema asks for an object or
 /// an array, unless [`RepairOptions::embedded_json`] is set. That parse runs
 /// once. A string that is not JSON stays a string. A local `#/$defs` or
-/// `#/definitions` ref is resolved. Any other ref is not. An unresolved
+/// `#/definitions` ref is resolved. A ref already being expanded stays
+/// `$ref`, so a cycle is not copied. Copying more than 32 local ref
+/// targets is an error. Any other ref is not. An unresolved
 /// `$ref` does not block a sibling keyword this crate can check. A checkable
 /// sibling, such as `maximum`, still applies. A closed object does not drop
 /// a key an unresolved `$ref` or `$dynamicRef` might name.
@@ -1659,6 +1661,54 @@ mod tests {
                 .iter()
                 .all(|item| item.kind != RewriteKind::ClosedTruncation)
         );
+    }
+
+    #[test]
+    fn xml_parameter_body_uses_the_caller_repair_options() {
+        let truncated = r#"<parameter name="meta">{"ok": true</parameter>"#;
+        match repair_json(truncated) {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value["meta"]["ok"], true);
+                assert!(
+                    repairs
+                        .iter()
+                        .any(|item| item.kind == RewriteKind::ClosedTruncation)
+                );
+            }
+            other => panic!("default truncation {other:?}"),
+        }
+        let mut options = RepairOptions::new();
+        options.truncation = false;
+        match repair_json_with(truncated, options) {
+            RepairOutcome::Repaired { value, repairs } => {
+                assert_eq!(value["meta"], "{\"ok\": true");
+                assert!(
+                    repairs
+                        .iter()
+                        .all(|item| item.kind != RewriteKind::ClosedTruncation)
+                );
+            }
+            other => panic!("truncation off {other:?}"),
+        }
+
+        let path = r#"<parameter name="meta">{"path": "C:\temp\file"}</parameter>"#;
+        match repair_json(path) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["meta"]["path"], "C:\\temp\\file");
+            }
+            other => panic!("default path {other:?}"),
+        }
+        let mut options = RepairOptions::new();
+        options.path_backslashes = false;
+        match repair_json_with(path, options) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                let text = value["meta"]["path"].as_str().expect("path");
+                assert!(text.contains('\t'), "{text:?}");
+                assert!(text.contains('\u{c}'), "{text:?}");
+                assert!(!text.contains('\\'), "{text:?}");
+            }
+            other => panic!("path backslashes off {other:?}"),
+        }
     }
 
     #[test]
@@ -9414,6 +9464,203 @@ mod tests {
             "$ref": "#/$defs/a%2Fb"
         });
         assert_eq!(normalize(&json!("7"), &percent).expect("percent").value, 7);
+    }
+
+    #[test]
+    fn branching_local_ref_is_not_copied_down_both_sides() {
+        let schema = json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "left": {"$ref": "#/$defs/node"},
+                        "right": {"$ref": "#/$defs/node"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            },
+            "$ref": "#/$defs/node"
+        });
+        let expanded = schema::schema_with_local_refs(&schema).expect("inline");
+        assert_eq!(expanded["type"], "object");
+        assert_eq!(expanded["properties"]["n"]["type"], "integer");
+        assert_eq!(expanded["properties"]["left"]["$ref"], "#/$defs/node");
+        assert_eq!(expanded["properties"]["right"]["$ref"], "#/$defs/node");
+        assert!(expanded["properties"]["left"].get("properties").is_none());
+        assert!(expanded["properties"]["right"].get("properties").is_none());
+
+        let value = json!({
+            "n": "1",
+            "left": {"n": "2", "left": {"n": "4"}},
+            "right": {"n": "3"}
+        });
+        let repaired = normalize(&value, &schema).expect("binary tree");
+        assert_eq!(repaired.value["n"], 1);
+        assert_eq!(repaired.value["left"]["n"], "2");
+        assert_eq!(repaired.value["left"]["left"]["n"], "4");
+        assert_eq!(repaired.value["right"]["n"], "3");
+    }
+
+    #[test]
+    fn single_local_self_ref_keeps_the_back_edge() {
+        let schema = json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "child": {"$ref": "#/$defs/node"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            },
+            "$ref": "#/$defs/node"
+        });
+        let expanded = schema::schema_with_local_refs(&schema).expect("inline");
+        assert_eq!(expanded["properties"]["n"]["type"], "integer");
+        assert_eq!(expanded["properties"]["child"]["$ref"], "#/$defs/node");
+        assert!(expanded.pointer("/properties/child/properties").is_none());
+
+        let repaired = normalize(
+            &json!({"n": "1", "child": {"n": "2", "child": {"n": "3"}}}),
+            &schema,
+        )
+        .expect("self ref");
+        assert_eq!(repaired.value["n"], 1);
+        assert_eq!(repaired.value["child"]["n"], "2");
+        assert_eq!(repaired.value["child"]["child"]["n"], "3");
+    }
+
+    #[test]
+    fn local_ref_inlines_each_acyclic_use() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/num"},
+                "b": {"$ref": "#/$defs/num"}
+            },
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!({"a": "1", "b": "2"}), &schema).expect("two refs");
+        assert_eq!(repaired.value["a"], 1);
+        assert_eq!(repaired.value["b"], 2);
+    }
+
+    #[test]
+    fn back_edge_keeps_annotation_siblings() {
+        let schema = json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "child": {
+                            "$ref": "#/$defs/node",
+                            "default": {"$ref": "#/$defs/leaf"}
+                        },
+                        "n": {"type": "integer"}
+                    }
+                },
+                "leaf": {"type": "integer"}
+            },
+            "$ref": "#/$defs/node"
+        });
+        let expanded = schema::schema_with_local_refs(&schema).expect("inline");
+        assert_eq!(expanded["properties"]["child"]["$ref"], "#/$defs/node");
+        assert_eq!(
+            expanded["properties"]["child"]["default"]["$ref"],
+            "#/$defs/leaf"
+        );
+        assert!(
+            expanded["properties"]["child"]["default"]
+                .get("type")
+                .is_none()
+        );
+        assert!(expanded["properties"]["child"].get("properties").is_none());
+
+        let repaired = normalize(&json!({"n": "1", "child": {"n": "2"}}), &schema).expect("cycle");
+        assert_eq!(repaired.value["n"], 1);
+        assert_eq!(repaired.value["child"]["n"], "2");
+    }
+
+    #[test]
+    fn encoded_ref_spelling_shares_one_expansion_target() {
+        let schema = json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "child": {
+                            "$ref": "#/$defs/%6eode",
+                            "default": {"$ref": "#/$defs/leaf"}
+                        },
+                        "n": {"type": "integer"}
+                    }
+                },
+                "leaf": {"type": "integer"}
+            },
+            "$ref": "#/$defs/node"
+        });
+        let expanded = schema::schema_with_local_refs(&schema).expect("inline");
+        assert_eq!(expanded["properties"]["child"]["$ref"], "#/$defs/%6eode");
+        assert_eq!(
+            expanded["properties"]["child"]["default"]["$ref"],
+            "#/$defs/leaf"
+        );
+        assert!(expanded["properties"]["child"].get("properties").is_none());
+        assert!(
+            expanded["properties"]["child"]["default"]
+                .get("type")
+                .is_none()
+        );
+
+        let repaired = normalize(&json!({"n": "1"}), &schema).expect("encoded cycle");
+        assert_eq!(repaired.value["n"], 1);
+
+        let shared = json!({
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/num"},
+                "b": {"$ref": "#/$defs/n%75m"}
+            },
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!({"a": "1", "b": "2"}), &shared).expect("two spellings");
+        assert_eq!(repaired.value["a"], 1);
+        assert_eq!(repaired.value["b"], 2);
+    }
+
+    #[test]
+    fn acyclic_ref_fan_out_past_the_clone_cap_is_unfixable() {
+        let levels = 6usize;
+        let mut defs = serde_json::Map::new();
+        defs.insert("leaf".to_string(), json!({"type": "integer"}));
+        let mut next = "#/$defs/leaf".to_string();
+        for level in (0..levels).rev() {
+            let name = format!("n{level}");
+            defs.insert(
+                name,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "l": {"$ref": next},
+                        "r": {"$ref": next}
+                    }
+                }),
+            );
+            next = format!("#/$defs/n{level}");
+        }
+        let schema = json!({"$defs": defs, "$ref": next});
+        // Six fan-out-2 hops plus the leaf. Fully expanded this is 127 clones.
+        let full_clones = (1usize << (levels + 1)) - 1;
+        assert!(
+            schema::LOCAL_REF_CLONE_LIMIT < full_clones,
+            "the fixture must stay past the cap"
+        );
+        let err = normalize(&json!({}), &schema).expect_err("fan-out");
+        assert!(
+            err.to_string()
+                .contains("schema ref expansion is too large"),
+            "{err}"
+        );
     }
 
     #[test]
