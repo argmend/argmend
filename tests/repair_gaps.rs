@@ -1750,3 +1750,46 @@ proptest! {
         prop_assert_eq!(colon_value_reason(&url, &scheme), None);
     }
 }
+
+fn sibling_minimum_reason(minimum: i64) -> Option<String> {
+    let schema = json!({
+        "$ref": "#/$defs/num",
+        "minimum": minimum,
+        "$defs": {"num": {"type": "integer"}}
+    });
+    match normalize(&json!("1"), &schema) {
+        Err(err) if minimum > 1 && err.to_string().contains("bounds") => None,
+        Ok(repaired) if minimum <= 1 && repaired.value == json!(1) => None,
+        other => Some(format!("minimum {minimum} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_local_ref_sibling() {
+    assert_eq!(sibling_minimum_reason(2), None);
+    let dynamic = json!({
+        "$dynamicRef": "#/$defs/num",
+        "$defs": {"num": {"type": "integer"}}
+    });
+    let repaired = normalize(&json!("1"), &dynamic).expect("dynamic");
+    assert_eq!(repaired.value, 1);
+    let remote = json!({"$ref": "https://example.com/other.json"});
+    let err = normalize(&json!("1"), &remote).expect_err("remote");
+    assert_eq!(err.to_string(), "remote ref was not evaluated");
+    assert!(!err.to_string().contains("example.com"));
+    let missing = json!({"$ref": "#/$defs/num", "$defs": {}});
+    let kept = normalize(&json!("1"), &missing).expect("missing");
+    assert_eq!(kept.value, "1");
+    let positive = json!({"$dynamicRef": "#positive"});
+    let kept = normalize(&json!("5"), &positive).expect("anchor");
+    assert_eq!(kept.value, "5");
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_sibling_minimum_uses_the_bounds_sentence(minimum in 2i64..34) {
+        prop_assert_eq!(sibling_minimum_reason(minimum), None);
+    }
+}

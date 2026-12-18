@@ -608,12 +608,14 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// error. A string is not parsed again when the schema asks for an object or
 /// an array, unless [`RepairOptions::embedded_json`] is set. That parse runs
 /// once. A string that is not JSON stays a string. A local `#/$defs` or
-/// `#/definitions` ref is resolved. A ref already being expanded stays
-/// `$ref`, so a cycle is not copied. Copying more than 32 local ref
-/// targets is an error. Any other ref is not. An unresolved
-/// `$ref` does not block a sibling keyword this crate can check. A checkable
-/// sibling, such as `maximum`, still applies. A closed object does not drop
-/// a key an unresolved `$ref` or `$dynamicRef` might name.
+/// `#/definitions` ref is resolved, including a `$dynamicRef` with that
+/// pointer. A ref already being expanded stays `$ref`, so a cycle is not
+/// copied. Copying more than 32 local ref targets is an error. A checkable
+/// sibling, such as `maximum`, is applied to the inlined target. A remote
+/// `$ref` or `$dynamicRef` is an error (`remote ref was not evaluated`)
+/// and is not fetched. An unresolved local ref does not block a sibling
+/// keyword this crate can check. A closed object does not drop a key an
+/// unresolved `$ref` or `$dynamicRef` might name.
 ///
 /// Blank input is `{}`, `[]`, or null, matching the schema type.
 ///
@@ -5122,20 +5124,42 @@ mod tests {
         let repaired = normalize(&json!("1"), &drafted).expect("schema beside ref");
         assert_eq!(repaired.value, json!(1));
 
-        let bounded = json!({
-            "$ref": "#/$defs/num",
-            "maximum": 10,
-            "$defs": {"num": {"type": "integer"}}
-        });
-        let repaired = normalize(&json!("11"), &bounded).expect("maximum blocks inline");
-        assert_eq!(repaired.value, json!("11"));
-
         let missing = json!({
             "$ref": "#/$defs/num",
             "$defs": {}
         });
         let repaired = normalize(&json!("1"), &missing).expect("missing target");
         assert_eq!(repaired.value, json!("1"));
+    }
+
+    #[test]
+    fn a_sibling_maximum_applies_after_a_local_ref() {
+        let schema = json!({
+            "$ref": "#/$defs/num",
+            "maximum": 10,
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!("1"), &schema).expect("inside");
+        assert_eq!(repaired.value, 1);
+        let err = normalize(&json!("11"), &schema).expect_err("outside");
+        assert!(err.to_string().contains("bounds"), "{err}");
+    }
+
+    #[test]
+    fn a_dynamic_ref_uses_the_local_target() {
+        let schema = json!({
+            "$dynamicRef": "#/$defs/num",
+            "$defs": {"num": {"type": "integer"}}
+        });
+        let repaired = normalize(&json!("1"), &schema).expect("dynamic");
+        assert_eq!(repaired.value, 1);
+        let remote = json!({"$ref": "https://example.com/num.json"});
+        let err = normalize(&json!("1"), &remote).expect_err("remote");
+        assert_eq!(err.to_string(), "remote ref was not evaluated");
+        assert!(!err.to_string().contains("example.com"));
+        let missing = json!({"$dynamicRef": "#/$defs/missing", "$defs": {}});
+        let repaired = normalize(&json!("1"), &missing).expect("missing");
+        assert_eq!(repaired.value, "1");
     }
 
     #[test]

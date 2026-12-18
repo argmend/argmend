@@ -48,14 +48,15 @@ pub(crate) const LOCAL_REF_CLONE_LIMIT: usize = 32;
 /// leaves [`RepairOptions::wrap_scalar`] off. [`normalize_with`] takes
 /// the same switches. Path backslashes, alias renames, and truncation
 /// stay on unless the caller turns them off. A local `#/$defs` or
-/// `#/definitions` ref is resolved. A ref already being expanded stays
-/// `$ref`, so a cycle is not copied. Annotation siblings on that edge,
-/// such as `default`, stay as written. Copying more than 32 local ref
-/// targets is an error. `$defs`, `definitions`, and annotation
-/// keys other than `const` and `enum` do not count as sibling keywords.
-/// Any other `$ref`, and `$dynamicRef`,
-/// are not. They do not veto a sibling `type`, and
-/// they do not hide a sibling bound such as `maximum`.
+/// `#/definitions` ref is resolved, including a `$dynamicRef` with that
+/// pointer. A ref already being expanded stays `$ref`, so a cycle is not
+/// copied. Annotation siblings on that edge, such as `default`, stay as
+/// written. Copying more than 32 local ref targets is an error. `$defs`,
+/// `definitions`, and annotation keys other than `const` and `enum` do
+/// not count as sibling keywords. A checkable sibling, such as
+/// `maximum`, is applied to the inlined target. A remote `$ref` or
+/// `$dynamicRef` is an error (`remote ref was not evaluated`) and is not
+/// fetched.
 ///
 /// A `parameters` object is the schema when this object is a tool wrapper,
 /// not a JSON Schema. A schema `type`, `properties`, or another schema
@@ -78,9 +79,10 @@ pub(crate) const LOCAL_REF_CLONE_LIMIT: usize = 32;
 /// rename a key one of those branches lists under `properties`. The same
 /// refusal applies when the object is open. An unresolved `$ref` or
 /// `$dynamicRef` on this object, or on one of those branches, blocks
-/// dropping a key. A local `#/$defs` or `#/definitions` ref is resolved.
-/// A ref already being expanded stays `$ref`. Copying more than 32 local
-/// ref targets is an error. Any other ref is not.
+/// dropping a key. A local `#/$defs` or `#/definitions` ref is resolved,
+/// including a `$dynamicRef` with that pointer. A ref already being
+/// expanded stays `$ref`. Copying more than 32 local ref targets is an
+/// error. A remote `$ref` or `$dynamicRef` is an error and is not fetched.
 pub fn normalize(value: &Value, schema: &Value) -> Result<Repaired, RepairError> {
     normalize_with(value, schema, RepairOptions::default())
 }
@@ -3652,16 +3654,39 @@ fn pattern_mismatch(schema: &Value, value: &Value) -> Result<(), RepairError> {
     }
 }
 
-/// Replace a schema that is only `{"$ref":"#/$defs/name"}` or
-/// `#/definitions/name`, or that same ref plus `$defs`, `definitions`,
-/// or annotation keys other than `const` and `enum`. A missing target,
-/// a remote ref, and a ref with a real sibling keyword stay as they are,
-/// so a sibling `maximum` still applies.
+/// Replace a schema that is only a local `#/$defs` or `#/definitions`
+/// pointer, including `$dynamicRef`, plus annotation keys other than
+/// `const` and `enum`. A sibling `maximum` is applied to the inlined
+/// target. A remote `$ref` or `$dynamicRef` is an error.
 fn ref_siblings_are_ignorable(map: &Map<String, Value>) -> bool {
-    map.contains_key("$ref")
+    has_schema_pointer(map)
         && map
             .iter()
-            .all(|(key, _)| key == "$ref" || ignorable_ref_sibling(key))
+            .all(|(key, _)| key == "$ref" || key == "$dynamicRef" || ignorable_ref_sibling(key))
+}
+
+fn has_schema_pointer(map: &Map<String, Value>) -> bool {
+    map.contains_key("$ref") || map.contains_key("$dynamicRef")
+}
+
+fn local_schema_pointer(map: &Map<String, Value>) -> Option<String> {
+    for key in ["$ref", "$dynamicRef"] {
+        let Some(text) = map.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if text.starts_with("#/$defs/") || text.starts_with("#/definitions/") {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
+fn has_remote_ref(map: &Map<String, Value>) -> bool {
+    ["$ref", "$dynamicRef"].iter().any(|key| {
+        map.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.starts_with('#'))
+    })
 }
 
 fn ignorable_ref_sibling(key: &str) -> bool {
@@ -3693,12 +3718,14 @@ fn inline_refs(
         }
         return Ok(());
     }
-    let reference = node
-        .as_object()
-        .filter(|map| ref_siblings_are_ignorable(map))
-        .and_then(|map| map.get("$ref"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    if let Some(map) = node.as_object()
+        && has_remote_ref(map)
+    {
+        return Err(RepairError::Ambiguous(
+            "remote ref was not evaluated".into(),
+        ));
+    }
+    let reference = node.as_object().and_then(local_schema_pointer);
     if let Some(reference) = reference
         && let Some(target) = local_def(root, resolved, &reference)
     {
@@ -3717,7 +3744,12 @@ fn inline_refs(
         }
         *clones += 1;
         expanding.push(target_id);
-        *node = target.clone();
+        let siblings = node.as_object().cloned();
+        *node = match siblings {
+            Some(map) if ref_siblings_are_ignorable(&map) => target.clone(),
+            Some(map) => merged_ref_schema(target, &map),
+            None => target.clone(),
+        };
         inline_refs(node, root, resolved, depth + 1, expanding, clones)?;
         expanding.pop();
         return Ok(());
@@ -3735,6 +3767,57 @@ fn inline_refs(
         }
     }
     Ok(())
+}
+
+fn merged_ref_schema(target: &Value, node: &Map<String, Value>) -> Value {
+    let Some(target_map) = target.as_object() else {
+        let mut wrapper = Map::new();
+        wrapper.insert(
+            "allOf".to_string(),
+            Value::Array(vec![
+                target.clone(),
+                Value::Object(ref_sibling_object(node)),
+            ]),
+        );
+        return Value::Object(wrapper);
+    };
+    let mut overlap = Map::new();
+    let mut outer = Map::new();
+    for (key, value) in node {
+        if matches!(
+            key.as_str(),
+            "$ref" | "$dynamicRef" | "$defs" | "definitions"
+        ) {
+            continue;
+        }
+        if target_map.contains_key(key) {
+            overlap.insert(key.clone(), value.clone());
+        } else {
+            outer.insert(key.clone(), value.clone());
+        }
+    }
+    if overlap.is_empty() {
+        let mut merged = target_map.clone();
+        merged.extend(outer);
+        return Value::Object(merged);
+    }
+    outer.insert(
+        "allOf".to_string(),
+        Value::Array(vec![target.clone(), Value::Object(overlap)]),
+    );
+    Value::Object(outer)
+}
+
+fn ref_sibling_object(node: &Map<String, Value>) -> Map<String, Value> {
+    node.iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "$ref" | "$dynamicRef" | "$defs" | "definitions"
+            )
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 fn local_def<'a>(root: &'a Value, resolved: &'a Value, reference: &str) -> Option<&'a Value> {
