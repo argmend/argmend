@@ -1199,6 +1199,34 @@ mod tests {
             ),
             "shorthand trailing text stays unfixable"
         );
+        match repair_json("<parameter name='path' note='a>b'>hello</parameter>") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "hello", "{value}");
+            }
+            other => panic!("single-quoted attribute -> {other:?}"),
+        }
+        match repair_json(
+            r#"<parameter name="path" note="a>b">hello</parameter><parameter name="n">1</parameter>"#,
+        ) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], "hello", "{value}");
+                assert_eq!(value["n"], "1", "{value}");
+            }
+            other => panic!("second parameter after a quoted greater-than -> {other:?}"),
+        }
+        match repair_json(r#"<parameter name="a>b">hello</parameter>"#) {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["a>b"], "hello", "{value}");
+            }
+            other => panic!("greater-than inside the name -> {other:?}"),
+        }
+        assert!(
+            matches!(
+                repair_json(r#"<parameter name="path" note="ab>hello</parameter>"#),
+                RepairOutcome::Unfixable(_)
+            ),
+            "an unclosed attribute quote does not slice the value"
+        );
     }
 
     #[test]
