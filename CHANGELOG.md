@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.1](https://github.com/argmend/argmend/compare/v0.5.0...v0.5.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* evaluate a propertyNames pattern ([#284](https://github.com/argmend/argmend/issues/284)) ([5189baa](https://github.com/argmend/argmend/commit/5189baabc3bfe13be057e43a3013782a350b476b))
+* inline a local ref that only has annotations ([#281](https://github.com/argmend/argmend/issues/281)) ([458b744](https://github.com/argmend/argmend/commit/458b744519295626e229c78f9aa300fe11ec3798))
+* keep a quoted greater-than inside an xml attribute ([#289](https://github.com/argmend/argmend/issues/289)) ([3171f26](https://github.com/argmend/argmend/commit/3171f26b2404c156320ce987ccb77fc7cdfd3c32))
+* keep an unquoted label escape out of a path ([#285](https://github.com/argmend/argmend/issues/285)) ([c65f84b](https://github.com/argmend/argmend/commit/c65f84b2279a26208993762924d4094e327b0c25))
+* keep path scans and schema checks on the same rules ([#287](https://github.com/argmend/argmend/issues/287)) ([80a3374](https://github.com/argmend/argmend/commit/80a3374d64c9e7a3e874f4f69dc492d2cd9d60ce))
+* keep unquoted device paths and forward-slash UNC paths ([#286](https://github.com/argmend/argmend/issues/286)) ([ee4cc32](https://github.com/argmend/argmend/commit/ee4cc3279006962faaf1e1d77c95e807cdb5972f))
+* match patternProperties before refusing a key ([#282](https://github.com/argmend/argmend/issues/282)) ([5a19be9](https://github.com/argmend/argmend/commit/5a19be98b4d803717d732ec6e7c6458e2a033935))
+* reject an invalid string pattern ([#278](https://github.com/argmend/argmend/issues/278)) ([ccaafae](https://github.com/argmend/argmend/commit/ccaafae4c4a036b4452090bbacf4f0498d12a590))
+* report a typed pattern miss inside applicators ([#280](https://github.com/argmend/argmend/issues/280)) ([9142997](https://github.com/argmend/argmend/commit/914299711b914757a2dbf554d540eac4734904d4))
+* stop unbounded local ref expansion ([#288](https://github.com/argmend/argmend/issues/288)) ([9ca46bb](https://github.com/argmend/argmend/commit/9ca46bb64a7fb5bc9476072c97e5b49d70ef0ba7))
+
 ## [0.5.0](https://github.com/argmend/argmend/compare/v0.4.4...v0.5.0) (2026-12-05)
 
 
