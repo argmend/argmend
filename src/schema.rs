@@ -3732,6 +3732,13 @@ fn coerce(value: &Value, schema: &Value, rewrites: &mut Vec<Rewrite>) -> Value {
     let types = schema_type_names(schema);
     // A union that includes string can keep the text. Coercing it would guess.
     if types.contains(&"string") {
+        if string_phrase_type(&types)
+            && let Some(member) = one_ascii_case_member(schema, text)
+            && member != text
+        {
+            rewrites.push(rewrite(RewriteKind::Syntax, format!("enum {member}")));
+            return Value::String(member);
+        }
         return value.clone();
     }
     if types.is_empty() {
@@ -3748,24 +3755,19 @@ fn coerce(value: &Value, schema: &Value, rewrites: &mut Vec<Rewrite>) -> Value {
         ));
         return Value::Null;
     }
-    if types.contains(&"boolean") {
-        if text.eq_ignore_ascii_case("true") {
-            rewrites.push(rewrite(
-                RewriteKind::BoolString,
-                "boolean string true".into(),
-            ));
-            return Value::Bool(true);
-        }
-        if text.eq_ignore_ascii_case("false") {
-            rewrites.push(rewrite(
-                RewriteKind::BoolString,
-                "boolean string false".into(),
-            ));
-            return Value::Bool(false);
-        }
+    if types.contains(&"boolean")
+        && let Some((word, bit)) = boolean_word(text)
+    {
+        rewrites.push(rewrite(
+            RewriteKind::BoolString,
+            format!("boolean string {word}"),
+        ));
+        return Value::Bool(bit);
     }
     if types.contains(&"integer")
-        && let Some(number) = integer_string(text).or_else(|| integer_from_zero_fraction(text))
+        && let Some(number) = integer_string(text)
+            .or_else(|| integer_from_zero_fraction(text))
+            .or_else(|| integer_from_seconds(text))
     {
         rewrites.push(rewrite(
             RewriteKind::NumberString,
@@ -3962,6 +3964,61 @@ fn record_constrained(text: &str, matched: &Value, schema: &Value, rewrites: &mu
 /// One leading `+` is unary plus. A second sign (`+-5`) is not a number
 /// token. An integer that fits in `u64` but not `i64` is still that integer.
 /// `const` and `enum` use this parser and follow the same rule.
+fn string_phrase_type(types: &[&str]) -> bool {
+    types.contains(&"string")
+        && !types
+            .iter()
+            .any(|ty| matches!(*ty, "number" | "integer" | "boolean"))
+}
+
+fn one_ascii_case_member(schema: &Value, text: &str) -> Option<String> {
+    let mut matched: Option<String> = None;
+    let mut consider = |member: &Value| -> bool {
+        let Some(word) = member.as_str() else {
+            return true;
+        };
+        if !word.eq_ignore_ascii_case(text) {
+            return true;
+        }
+        if matched.is_some() {
+            return false;
+        }
+        matched = Some(word.to_string());
+        true
+    };
+    if let Some(const_value) = schema.get("const")
+        && !consider(const_value)
+    {
+        return None;
+    }
+    if let Some(items) = schema.get("enum").and_then(Value::as_array) {
+        for item in items {
+            if !consider(item) {
+                return None;
+            }
+        }
+    }
+    matched
+}
+
+fn boolean_word(text: &str) -> Option<(&'static str, bool)> {
+    match text.to_ascii_lowercase().as_str() {
+        "true" => Some(("true", true)),
+        "false" => Some(("false", false)),
+        "yes" => Some(("yes", true)),
+        "no" => Some(("no", false)),
+        "1" => Some(("1", true)),
+        "0" => Some(("0", false)),
+        _ => None,
+    }
+}
+
+/// `"30s"` is 30 seconds. `3sec`, `3m`, and `3S` are not.
+fn integer_from_seconds(text: &str) -> Option<serde_json::Number> {
+    let digits = text.strip_suffix('s')?;
+    integer_string(digits)
+}
+
 fn integer_string(text: &str) -> Option<serde_json::Number> {
     let text = without_digit_underscores(text)?;
     let text = without_unary_plus(&text);

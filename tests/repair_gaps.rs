@@ -1455,6 +1455,84 @@ proptest! {
     }
 }
 
+fn typed_token_reason(raw: &str, schema: &Value, key: &str, expected: &Value) -> Option<String> {
+    let request = RepairRequest::new("tool", raw, Some(schema));
+    match repair_args(&request) {
+        Ok(repaired) => {
+            if repaired.value.get(key) != Some(expected) {
+                return Some(format!("{raw} -> {}", repaired.value));
+            }
+            None
+        }
+        Err(err) => Some(format!("{raw} -> {err}")),
+    }
+}
+
+#[test]
+fn neighbor_typed_token() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"command": {"type": "string"}}
+    });
+    let text = Value::String("0x00ff".to_string());
+    assert_eq!(
+        typed_token_reason("{command: 0x00ff}", &schema, "command", &text),
+        None
+    );
+    assert!(matches!(
+        repair_json("{command: echo hi}"),
+        RepairOutcome::Unfixable(_)
+    ));
+    let union = json!({
+        "type": "object",
+        "properties": {"n": {"type": ["string", "integer"]}}
+    });
+    let kept = normalize(&json!({"n": "3s"}), &union).expect("union");
+    assert_eq!(kept.value["n"], "3s");
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_typed_token_follows_the_property(
+        hex in "[0-9a-f]{1,4}",
+        seconds in 1u8..20,
+        word in "Yes|No",
+    ) {
+        let string_schema = json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}}
+        });
+        let text = Value::String(format!("0x{hex} go"));
+        let raw = format!("{{command: 0x{hex} go}}");
+        prop_assert_eq!(typed_token_reason(&raw, &string_schema, "command", &text), None);
+        let integer_schema = json!({
+            "type": "object",
+            "properties": {"timeout": {"type": "integer"}}
+        });
+        let number = Value::from(seconds);
+        let raw = format!("{{timeout: {seconds}s}}");
+        prop_assert_eq!(typed_token_reason(&raw, &integer_schema, "timeout", &number), None);
+        let boolean_schema = json!({
+            "type": "object",
+            "properties": {"force": {"type": "boolean"}}
+        });
+        let bit = Value::Bool(word == "Yes");
+        let raw = format!("{{force: {word}}}");
+        prop_assert_eq!(typed_token_reason(&raw, &boolean_schema, "force", &bit), None);
+        let enum_schema = json!({
+            "type": "object",
+            "properties": {"op": {"type": "string", "enum": ["add", "list"]}}
+        });
+        let member = Value::String("list".to_string());
+        prop_assert_eq!(
+            typed_token_reason("{op: List}", &enum_schema, "op", &member),
+            None
+        );
+    }
+}
+
 fn triple_quote_reason(raw: &str, expected: &str) -> Option<String> {
     match repair_json(raw) {
         RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {

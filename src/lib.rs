@@ -235,7 +235,8 @@ pub enum RepairError {
 /// `//` or `/*` after a port or a path digit stays in that path.
 /// `{n: 12 // note}` is still a comment. `//` and `/*` inside a
 /// `"""` or `'''` triple-quoted string stay. `0x10` and `1_000` inside an
-/// unquoted path stay. A bare `0x10` still becomes 16.
+/// unquoted path stay. A bare `0x10` still becomes 16. A string property
+/// keeps `0x10` as text, and an integer property still becomes 16.
 /// A sentence after one object or array is removed, as in `{"a": 1}`
 /// followed by `Done.`. A label with a colon after a finished object is
 /// removed. One trailing path after a finished object is removed, including
@@ -590,6 +591,10 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// mismatch is an error, and `format` is still not evaluated. The host still
 /// validates before it runs a tool.
 ///
+/// When the schema property is type string, and not also a number, integer,
+/// or boolean, the rest of the value up to the next key is that string,
+/// including quotes and `&&`.
+///
 /// A string property named `path`, `file`, `file_path`, `filepath`, or
 /// `path_name` keeps a Windows separator. Another string property keeps a
 /// one-letter label escape such as `Q:\nWhat`. A decoded newline in a UNC
@@ -660,7 +665,11 @@ pub fn repair_args(request: &RepairRequest<'_>) -> Result<Repaired, RepairError>
         return Ok(repaired);
     }
 
-    let (value, mut rewrites) = match salvage_value(request.raw, request.options) {
+    let prepared = request
+        .schema
+        .map(|schema| syntax::prepare_typed_values(request.raw, schema));
+    let raw = prepared.as_deref().unwrap_or(request.raw);
+    let (value, mut rewrites) = match salvage_value(raw, request.options) {
         Ok(parsed) => parsed,
         Err(err) => return Err(named(request.tool_name, err)),
     };
@@ -7414,8 +7423,11 @@ mod tests {
         });
         let repaired = normalize(&json!("true"), &schema).expect("then");
         assert_eq!(repaired.value, true);
-        let repaired = normalize(&json!("1"), &schema).expect("else");
-        assert_eq!(repaired.value, 1);
+        // "1" is a boolean string, so the boolean `if` matches.
+        let repaired = normalize(&json!("1"), &schema).expect("boolean one");
+        assert_eq!(repaired.value, true);
+        let repaired = normalize(&json!("2"), &schema).expect("else");
+        assert_eq!(repaired.value, 2);
         let kept = normalize(&json!("hello"), &schema).expect("neither");
         assert_eq!(kept.value, "hello");
         assert!(kept.rewrites.is_empty());
@@ -7579,8 +7591,12 @@ mod tests {
         let schema = json!({
             "oneOf": [{"type": "integer"}, {"type": "boolean"}]
         });
-        let repaired = normalize(&json!("1"), &schema).expect("integer");
-        assert_eq!(repaired.value, 1);
+        let repaired = normalize(&json!("2"), &schema).expect("integer");
+        assert_eq!(repaired.value, 2);
+        // "1" matches both the integer and the boolean branch.
+        let kept = normalize(&json!("1"), &schema).expect("both one and true");
+        assert_eq!(kept.value, "1");
+        assert!(kept.rewrites.is_empty(), "{:?}", kept.rewrites);
         let repaired = normalize(&json!("true"), &schema).expect("bool");
         assert_eq!(repaired.value, true);
         let kept = normalize(&json!("hello"), &schema).expect("neither");
@@ -7603,8 +7619,12 @@ mod tests {
         let any = json!({
             "anyOf": [{"type": "integer"}, {"type": "boolean"}]
         });
-        let repaired = normalize(&json!("1"), &any).expect("any");
-        assert_eq!(repaired.value, 1);
+        let repaired = normalize(&json!("2"), &any).expect("any integer");
+        assert_eq!(repaired.value, 2);
+        // "1" matches both branches, so anyOf does not pick one.
+        let kept = normalize(&json!("1"), &any).expect("any both");
+        assert_eq!(kept.value, "1");
+        assert!(kept.rewrites.is_empty(), "{:?}", kept.rewrites);
 
         let duplicate = json!({
             "oneOf": [{"type": "integer"}, {"type": "integer"}]
@@ -9771,6 +9791,169 @@ mod tests {
             normalize(&dotted, &schema).expect("dotted").value["path"],
             "C:\\nWhat.txt"
         );
+    }
+
+    fn args(raw: &str, schema: &Value) -> Repaired {
+        repair_args(&RepairRequest::new("tool", raw, Some(schema))).expect(raw)
+    }
+
+    #[test]
+    fn a_string_property_keeps_an_unquoted_phrase() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "integer"},
+                "note": {"type": "string"},
+                "title": {"type": "string"}
+            }
+        });
+        let repaired = args("{command: echo hi}", &schema);
+        assert_eq!(repaired.value["command"], "echo hi");
+        let repaired = args("{command: echo \"hi there\"}", &schema);
+        assert_eq!(repaired.value["command"], "echo \"hi there\"");
+        let repaired = args("{command: echo 'hi there'}", &schema);
+        assert_eq!(repaired.value["command"], "echo 'hi there'");
+        let repaired = args("{command: echo hi && echo bye}", &schema);
+        assert_eq!(repaired.value["command"], "echo hi && echo bye");
+        let repaired = args("{command: echo hi, timeout: 3}", &schema);
+        assert_eq!(repaired.value["command"], "echo hi");
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = args(
+            r"{command: dir C:\Windows\System32\cmd.exe, timeout: 3}",
+            &schema,
+        );
+        assert_eq!(
+            repaired.value["command"],
+            "dir C:\\Windows\\System32\\cmd.exe"
+        );
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = args("{note: see http://example.com/a}", &schema);
+        assert_eq!(repaired.value["note"], "see http://example.com/a");
+        assert!(matches!(
+            repair_json("{title: rock 'n' roll}"),
+            RepairOutcome::Unfixable(_)
+        ));
+        let repaired = args("{title: rock 'n' roll}", &schema);
+        assert_eq!(repaired.value["title"], "rock 'n' roll");
+        assert!(matches!(
+            repair_json("{command: echo hi}"),
+            RepairOutcome::Unfixable(_)
+        ));
+        assert!(matches!(
+            repair_json("{a: hello world}"),
+            RepairOutcome::Unfixable(_)
+        ));
+    }
+
+    #[test]
+    fn a_hex_token_in_a_string_property_stays_text() {
+        let string_schema = json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}}
+        });
+        let integer_schema = json!({
+            "type": "object",
+            "properties": {"command": {"type": "integer"}}
+        });
+        let repaired = args("{command: 0x10}", &string_schema);
+        assert_eq!(repaired.value["command"], "0x10");
+        let repaired = args("{command: 0x10}", &integer_schema);
+        assert_eq!(repaired.value["command"], 16);
+        assert!(matches!(
+            repair_json("{command: 0x10}"),
+            RepairOutcome::Repaired { value, .. } if value["command"] == 16
+        ));
+        assert!(matches!(
+            repair_json("{command: 0x}"),
+            RepairOutcome::Unfixable(_)
+        ));
+    }
+
+    #[test]
+    fn a_duration_suffix_on_an_integer_is_that_integer() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"timeout": {"type": "integer"}}
+        });
+        let repaired = args("{timeout: 3s}", &schema);
+        assert_eq!(repaired.value["timeout"], 3);
+        let repaired = normalize(&json!({"timeout": "30s"}), &schema).expect("30s");
+        assert_eq!(repaired.value["timeout"], 30);
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "integer string 30s"),
+            "{:?}",
+            repaired.rewrites
+        );
+        let both = json!({
+            "type": "object",
+            "properties": {"timeout": {"type": ["string", "integer"]}}
+        });
+        let repaired = normalize(&json!({"timeout": "30s"}), &both).expect("union");
+        assert_eq!(repaired.value["timeout"], "30s");
+        for raw in ["{timeout: 3sec}", "{timeout: 3m}", "{timeout: 3S}"] {
+            assert!(
+                repair_args(&RepairRequest::new("tool", raw, Some(&schema))).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn yes_no_and_one_coerce_to_a_boolean() {
+        let schema = json!({"type": "boolean"});
+        for (text, bit, word) in [
+            ("yes", true, "yes"),
+            ("YES", true, "yes"),
+            ("no", false, "no"),
+            ("1", true, "1"),
+            ("0", false, "0"),
+        ] {
+            let repaired = normalize(&json!(text), &schema).expect(text);
+            assert_eq!(repaired.value, bit, "{text}");
+            assert!(
+                repaired
+                    .rewrites
+                    .iter()
+                    .any(|item| item.detail == format!("boolean string {word}")),
+                "{text} {:?}",
+                repaired.rewrites
+            );
+        }
+        for text in ["2", "true story", "01", "on"] {
+            let repaired = normalize(&json!(text), &schema).expect(text);
+            assert_eq!(repaired.value, text);
+        }
+        let union = json!({"type": ["boolean", "string"]});
+        let repaired = normalize(&json!("yes"), &union).expect("union");
+        assert_eq!(repaired.value, "yes");
+    }
+
+    #[test]
+    fn a_string_enum_matches_one_ascii_case() {
+        let schema = json!({"type": "string", "enum": ["add", "list"]});
+        let repaired = normalize(&json!("List"), &schema).expect("list");
+        assert_eq!(repaired.value, "list");
+        assert!(
+            repaired
+                .rewrites
+                .iter()
+                .any(|item| item.detail == "enum list"),
+            "{:?}",
+            repaired.rewrites
+        );
+        let repaired = normalize(&json!("add"), &schema).expect("exact");
+        assert_eq!(repaired.value, "add");
+        assert!(repaired.rewrites.is_empty(), "{:?}", repaired.rewrites);
+        let both = json!({"type": "string", "enum": ["add", "Add"]});
+        let repaired = normalize(&json!("ADD"), &both).expect("two");
+        assert_eq!(repaired.value, "ADD");
+        let boolean = json!({"type": "boolean"});
+        let repaired = normalize(&json!("TRUE"), &boolean).expect("true");
+        assert_eq!(repaired.value, true);
     }
 
     #[test]

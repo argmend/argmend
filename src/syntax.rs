@@ -4046,6 +4046,414 @@ pub(crate) fn strip_json_comments(s: &str) -> String {
     out
 }
 
+/// Quote a string property's phrase, and drop one `s` on an integer, before
+/// the syntax stages run. `repair_json` does not call this.
+pub(crate) fn prepare_typed_values(raw: &str, schema: &Value) -> String {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return raw.to_string();
+    };
+    let Some(start) = raw.find('{') else {
+        return raw.to_string();
+    };
+    let (prefix, body) = raw.split_at(start);
+    let rewritten = rewrite_typed_object(body, properties);
+    format!("{prefix}{rewritten}")
+}
+
+fn rewrite_typed_object(raw: &str, properties: &serde_json::Map<String, Value>) -> String {
+    if !raw.starts_with('{') {
+        return raw.to_string();
+    }
+    let mut out = String::from("{");
+    let mut rest = &raw[1..];
+    loop {
+        let skipped = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..skipped]);
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('}') {
+            out.push_str(rest);
+            break;
+        }
+        if rest.starts_with(',') {
+            out.push(',');
+            rest = &rest[1..];
+            continue;
+        }
+        let Some(split) = read_property_key(rest) else {
+            out.push_str(rest);
+            break;
+        };
+        let consumed = rest.len() - split.rest.len();
+        out.push_str(&rest[..consumed]);
+        rest = split.rest;
+        let skipped = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..skipped]);
+        rest = rest.trim_start();
+        if !rest.starts_with(':') {
+            out.push_str(rest);
+            break;
+        }
+        out.push(':');
+        rest = &rest[1..];
+        let skipped = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..skipped]);
+        rest = rest.trim_start();
+        let types = properties
+            .get(&split.name)
+            .map(property_type_names)
+            .unwrap_or_default();
+        let (written, next) = if string_phrase_property(&types) {
+            take_string_phrase(rest)
+        } else if integer_seconds_property(&types) {
+            take_integer_seconds(rest)
+        } else {
+            copy_one_value(rest)
+        };
+        out.push_str(&written);
+        rest = next;
+    }
+    out
+}
+
+struct KeySplit<'a> {
+    name: String,
+    rest: &'a str,
+}
+
+fn read_property_key(text: &str) -> Option<KeySplit<'_>> {
+    if let Some(body) = text.strip_prefix('"') {
+        let mut escaped = false;
+        for (index, ch) in body.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                let name = body[..index].replace("\\\"", "\"").replace("\\\\", "\\");
+                return Some(KeySplit {
+                    name,
+                    rest: &body[index + 1..],
+                });
+            }
+        }
+        return None;
+    }
+    let end = text
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(text.len());
+    if end == 0 {
+        return None;
+    }
+    Some(KeySplit {
+        name: text[..end].to_string(),
+        rest: &text[end..],
+    })
+}
+
+fn property_type_names(schema: &Value) -> Vec<&str> {
+    match schema.get("type") {
+        Some(Value::String(text)) => vec![text.as_str()],
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn string_phrase_property(types: &[&str]) -> bool {
+    types.contains(&"string")
+        && !types
+            .iter()
+            .any(|ty| matches!(*ty, "number" | "integer" | "boolean"))
+}
+
+fn integer_seconds_property(types: &[&str]) -> bool {
+    types.contains(&"integer") && !types.contains(&"string")
+}
+
+fn take_string_phrase(value: &str) -> (String, &str) {
+    if let Some(after) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        if !after.starts_with(|ch: char| ch.is_ascii_hexdigit()) {
+            return (value[..2].to_string(), &value[2..]);
+        }
+        let end = phrase_end(value);
+        return (json_quote(value[..end].trim_end()), &value[end..]);
+    }
+    if starts_finished_value(value) {
+        let end = finished_value_len(value);
+        return (value[..end].to_string(), &value[end..]);
+    }
+    let end = phrase_end(value);
+    (json_quote(value[..end].trim_end()), &value[end..])
+}
+
+fn take_integer_seconds(value: &str) -> (String, &str) {
+    if let Some(end) = seconds_suffix_len(value) {
+        return (value[..end - 1].to_string(), &value[end..]);
+    }
+    copy_one_value(value)
+}
+
+fn seconds_suffix_len(value: &str) -> Option<usize> {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        index = 1;
+    }
+    let digits = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == digits || bytes.get(index) != Some(&b's') {
+        return None;
+    }
+    let after = index + 1;
+    if bytes
+        .get(after)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        return None;
+    }
+    Some(after)
+}
+
+fn copy_one_value(value: &str) -> (String, &str) {
+    let end = finished_value_len(value);
+    (value[..end].to_string(), &value[end..])
+}
+
+fn starts_finished_value(value: &str) -> bool {
+    let Some(first) = value.chars().next() else {
+        return false;
+    };
+    if matches!(first, '"' | '\'' | '{' | '[') {
+        return true;
+    }
+    if first.is_ascii_digit()
+        || (first == '-' && value.chars().nth(1).is_some_and(|ch| ch.is_ascii_digit()))
+    {
+        return true;
+    }
+    matches!(
+        value
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '}' | ']'))
+            .next(),
+        Some("true" | "false" | "null" | "True" | "False" | "None")
+    )
+}
+
+fn finished_value_len(value: &str) -> usize {
+    if value.is_empty() {
+        return 0;
+    }
+    let bytes = value.as_bytes();
+    match bytes[0] {
+        b'"' | b'\'' => matching_quote_len(value),
+        b'{' | b'[' => balanced_container_len(value),
+        b'-' | b'0'..=b'9' => number_token_len(value),
+        _ => value
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '}' | ']'))
+            .unwrap_or(value.len()),
+    }
+}
+
+fn matching_quote_len(value: &str) -> usize {
+    let quote = value.as_bytes()[0] as char;
+    let mut escaped = false;
+    for (index, ch) in value.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote == '"' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return index + ch.len_utf8();
+        }
+    }
+    value.len()
+}
+
+fn balanced_container_len(value: &str) -> usize {
+    let mut brace = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in value.char_indices() {
+        if let Some(mark) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && mark == '"' {
+                escaped = true;
+                continue;
+            }
+            if ch == mark {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' => brace += 1,
+            '}' => {
+                brace -= 1;
+                if brace == 0 && bracket == 0 {
+                    return index + 1;
+                }
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket -= 1;
+                if brace == 0 && bracket == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    value.len()
+}
+
+fn number_token_len(value: &str) -> usize {
+    let bytes = value.as_bytes();
+    let mut index = usize::from(bytes.first() == Some(&b'-') || bytes.first() == Some(&b'+'));
+    while index < bytes.len()
+        && (bytes[index].is_ascii_digit()
+            || matches!(bytes[index], b'.' | b'e' | b'E' | b'+' | b'-'))
+    {
+        index += 1;
+    }
+    index
+}
+
+fn phrase_end(value: &str) -> usize {
+    let chars: Vec<(usize, char)> = value.char_indices().collect();
+    let mut index = 0;
+    let mut brace = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    while index < chars.len() {
+        let (byte, ch) = chars[index];
+        if let Some(mark) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && mark == '"' {
+                escaped = true;
+            } else if ch == mark {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            index += 1;
+            continue;
+        }
+        match ch {
+            '{' => brace += 1,
+            '}' => {
+                if brace == 0 && bracket == 0 {
+                    return value[..byte].trim_end().len();
+                }
+                brace -= 1;
+            }
+            '[' => bracket += 1,
+            ']' => {
+                if bracket == 0 && brace == 0 {
+                    return value[..byte].trim_end().len();
+                }
+                bracket -= 1;
+            }
+            ',' if brace == 0 && bracket == 0 && next_token_is_key(&value[byte + 1..]) => {
+                return value[..byte].trim_end().len();
+            }
+            _ if brace == 0 && bracket == 0 && key_starts_at(&chars, index) => {
+                return value[..byte].trim_end().len();
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    value.trim_end().len()
+}
+
+fn next_token_is_key(text: &str) -> bool {
+    let text = text.trim_start();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    key_starts_at(&chars, 0)
+}
+
+fn key_starts_at(chars: &[(usize, char)], index: usize) -> bool {
+    if index >= chars.len() {
+        return false;
+    }
+    let ch = chars[index].1;
+    if !(ch.is_ascii_alphabetic() || ch == '_') {
+        return false;
+    }
+    if index > 0 {
+        let prev = chars[index - 1].1;
+        if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '-' | '\\' | '/' | '.' | ':') {
+            return false;
+        }
+    }
+    let mut end = index;
+    while end < chars.len() && (chars[end].1.is_ascii_alphanumeric() || chars[end].1 == '_') {
+        end += 1;
+    }
+    let word: String = chars[index..end].iter().map(|(_, ch)| *ch).collect();
+    let mut colon = end;
+    while colon < chars.len() && chars[colon].1.is_ascii_whitespace() {
+        colon += 1;
+    }
+    if colon >= chars.len() || chars[colon].1 != ':' {
+        return false;
+    }
+    if word.chars().count() == 1
+        && word
+            .chars()
+            .next()
+            .is_some_and(|letter| letter.is_ascii_alphabetic())
+        && matches!(chars.get(colon + 1).map(|(_, ch)| *ch), Some('\\' | '/'))
+    {
+        return false;
+    }
+    if word.chars().all(|letter| letter.is_ascii_alphabetic())
+        && chars.get(colon + 1).map(|(_, ch)| *ch) == Some('/')
+        && chars.get(colon + 2).map(|(_, ch)| *ch) == Some('/')
+    {
+        return false;
+    }
+    true
+}
+
+fn json_quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
