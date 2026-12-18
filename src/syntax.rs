@@ -1098,7 +1098,7 @@ pub(crate) fn quote_bare_keys(s: &str) -> String {
                     j += 1;
                 }
 
-                if j < len && chars[j] == ':' {
+                if j < len && chars[j] == ':' && !letter_colon_continues_path(&chars, j, &ident) {
                     // It is a bare key -- quote it.
                     out.push('"');
                     out.push_str(&ident);
@@ -1796,6 +1796,14 @@ pub(crate) fn quote_unquoted_paths(s: &str) -> String {
                 index = end;
                 continue;
             }
+            // `dir C:\Windows` and `see https://example.com` are one value.
+            // A word with no drive and no `scheme://` is left for later.
+            if let Some(end) = embedded_colon_value_end(&chars, index) {
+                push_json_string(&mut out, &chars[index..end]);
+                prev_sig = Some('"');
+                index = end;
+                continue;
+            }
         }
         let ch = chars[index];
         out.push(ch);
@@ -1956,6 +1964,107 @@ fn url_path_end(chars: &[char], index: usize) -> Option<usize> {
 
 fn preceded_by_ident(chars: &[char], index: usize) -> bool {
     index > 0 && (chars[index - 1].is_ascii_alphanumeric() || chars[index - 1] == '_')
+}
+
+/// One ASCII letter, then `:`, then `\` or `/`. That colon is a drive,
+/// not a bare key.
+fn letter_colon_continues_path(chars: &[char], colon: usize, ident: &str) -> bool {
+    let mut letters = ident.chars();
+    let Some(first) = letters.next() else {
+        return false;
+    };
+    if letters.next().is_some() || !first.is_ascii_alphabetic() {
+        return false;
+    }
+    matches!(chars.get(colon + 1), Some('\\' | '/'))
+}
+
+/// A bare word followed by a drive or a `scheme://` URL, still inside
+/// the same value. The span runs from `start` through that path.
+/// `{command: echo hi}` has neither, so this returns `None`.
+fn embedded_colon_value_end(chars: &[char], start: usize) -> Option<usize> {
+    if start >= chars.len() || !starts_bare_word(chars[start]) {
+        return None;
+    }
+    let mut index = start;
+    let mut brace = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(mark) = quote {
+            if mark == '"' && ch == '\\' {
+                index = (index + 2).min(chars.len());
+                continue;
+            }
+            if ch == mark {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') && quote_delimiter(chars, index) {
+            quote = Some(ch);
+            index += 1;
+            continue;
+        }
+        if brace == 0 && bracket == 0 {
+            if ch == '}' || ch == ']' {
+                return None;
+            }
+            if ch == ',' && following_token_is_key(chars, index + 1) {
+                return None;
+            }
+            if starts_bare_word(ch) {
+                if let Some(end) =
+                    drive_path_end(chars, index).or_else(|| url_path_end(chars, index))
+                {
+                    return Some(end);
+                }
+                if index != start && bare_key_at(chars, index) {
+                    return None;
+                }
+            }
+        }
+        match ch {
+            '{' => brace += 1,
+            '}' => brace -= 1,
+            '[' => bracket += 1,
+            ']' => bracket -= 1,
+            _ => {}
+        }
+        if brace < 0 || bracket < 0 {
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn quote_delimiter(chars: &[char], index: usize) -> bool {
+    index == 0 || chars[index - 1].is_ascii_whitespace() || opens_unquoted_path(chars[index - 1])
+}
+
+fn bare_key_at(chars: &[char], index: usize) -> bool {
+    if index >= chars.len() || !starts_bare_word(chars[index]) {
+        return false;
+    }
+    if drive_path_end(chars, index).is_some() || url_path_end(chars, index).is_some() {
+        return false;
+    }
+    let end = bare_word_end(chars, index);
+    let mut next = end;
+    while next < chars.len() && chars[next].is_ascii_whitespace() {
+        next += 1;
+    }
+    next < chars.len() && chars[next] == ':'
+}
+
+fn following_token_is_key(chars: &[char], mut index: usize) -> bool {
+    while index < chars.len() && chars[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    index < chars.len() && bare_key_at(chars, index)
 }
 
 fn consume_unquoted_path(chars: &[char], start: usize) -> usize {

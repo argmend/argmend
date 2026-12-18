@@ -1245,3 +1245,55 @@ proptest! {
         );
     }
 }
+
+fn colon_value_reason(raw: &str, forbidden_key: &str) -> Option<String> {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            let Some(object) = value.as_object() else {
+                return Some(format!("colon value {raw} is not an object"));
+            };
+            if object.len() != 1 {
+                return Some(format!("colon value {raw} has {} keys", object.len()));
+            }
+            let Some(text) = object.values().next().and_then(Value::as_str) else {
+                return Some(format!("colon value {raw} is not a string"));
+            };
+            if !text.contains(":\\") && !text.contains("://") {
+                return Some(format!("colon value {raw} dropped the path"));
+            }
+            if object.contains_key(forbidden_key) {
+                return Some(format!("colon value {raw} kept key {forbidden_key}"));
+            }
+            None
+        }
+        other => Some(format!("colon value {raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_colon_in_a_value() {
+    let raw = "{note: see http://example.com/a}";
+    assert_eq!(colon_value_reason(raw, "http"), None, "{raw}");
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } => {
+            assert_eq!(value["note"], "see http://example.com/a");
+        }
+        other => panic!("{raw} -> {other:?}"),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn colon_in_a_value_keeps_the_drive_or_url(
+        letter in "[CDE]",
+        scheme in "http|https|file",
+        word in "[a-z]{1,4}",
+    ) {
+        let drive = format!("{{cmd: {word} {letter}:\\seg\\a.txt}}");
+        prop_assert_eq!(colon_value_reason(&drive, &letter), None);
+        let url = format!("{{note: {word} {scheme}://host/a}}");
+        prop_assert_eq!(colon_value_reason(&url, &scheme), None);
+    }
+}

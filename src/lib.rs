@@ -206,7 +206,8 @@ pub enum RepairError {
 /// Non-ASCII whitespace inside an unquoted path stays in the path.
 /// U+3000 does not become U+0020.
 /// A JSON escape after a one-letter label, such as `Q:\n` or `Q:\n\n`, stays that escape when the token has no later `.`, `\`, or `/`.
-/// An unquoted drive path is one string. A `{...}` inside that path
+/// An unquoted drive path is one string. A drive path or a `scheme://`
+/// URL after a word stays in that value. A `{...}` inside that path
 /// stays there. The `}` that closes the surrounding object is not that closer
 /// when the `{` in the path has no closer of its own.
 /// A missing comma between two of those paths is inserted.
@@ -3888,6 +3889,74 @@ mod tests {
             ),
             "a label after a space stays two words"
         );
+    }
+
+    #[test]
+    fn a_colon_inside_an_unquoted_value_stays_in_the_value() {
+        fn one_string(raw: &str, key: &str, expected: &str) {
+            match repair_json(raw) {
+                RepairOutcome::Repaired { value, .. } => {
+                    assert_eq!(
+                        value.as_object().map(serde_json::Map::len),
+                        Some(1),
+                        "{value}"
+                    );
+                    assert_eq!(value[key], expected, "{raw} {value}");
+                }
+                other => panic!("{raw:?} -> {other:?}"),
+            }
+        }
+
+        one_string(
+            r"{command: dir C:\Windows\System32\cmd.exe}",
+            "command",
+            r"dir C:\Windows\System32\cmd.exe",
+        );
+        one_string(
+            "{note: see https://example.com/a}",
+            "note",
+            "see https://example.com/a",
+        );
+        match repair_json(r"{command: dir C:\Windows\System32\cmd.exe, timeout: 3}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(
+                    value.as_object().map(serde_json::Map::len),
+                    Some(2),
+                    "{value}"
+                );
+                assert_eq!(value["command"], r"dir C:\Windows\System32\cmd.exe");
+                assert_eq!(value["timeout"], 3);
+                assert!(value.get("C").is_none(), "{value}");
+            }
+            other => panic!("command and timeout -> {other:?}"),
+        }
+        match repair_json(r"{path: C:\Windows\System32\cmd.exe}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["path"], r"C:\Windows\System32\cmd.exe");
+            }
+            other => panic!("bare path -> {other:?}"),
+        }
+        match repair_json("{C: 1}") {
+            RepairOutcome::Repaired { value, .. } => assert_eq!(value["C"], 1),
+            other => panic!("drive key -> {other:?}"),
+        }
+        match repair_json(r#"{https: "ok"}"#) {
+            RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+                assert_eq!(value["https"], "ok");
+            }
+            other => panic!("https key -> {other:?}"),
+        }
+        match repair_json("{a: 1 b: 2}") {
+            RepairOutcome::Repaired { value, .. } => {
+                assert_eq!(value["a"], 1);
+                assert_eq!(value["b"], 2);
+            }
+            other => panic!("missing comma -> {other:?}"),
+        }
+        assert!(matches!(
+            repair_json("{command: echo hi}"),
+            RepairOutcome::Unfixable(_)
+        ));
     }
 
     #[test]
