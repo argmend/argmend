@@ -98,7 +98,7 @@ Any other object is still the schema itself. Blank input becomes `{}`, `[]`, or 
 
 ## Streaming preview
 
-`preview_args` reads an argument while tokens are still arriving. It does not repair the text. `repair_json("[1, 2, 3")` stays `Unfixable`. The preview can show `[1, 2, 3]` with `complete: false`. That partial value must not be passed to a tool. `complete` is true only when the text is already one JSON value.
+`preview_args` reads an argument while tokens are still arriving. It does not close a truncated value. `repair_json("[1, 2, 3")` stays `Unfixable`. The preview can show `[1, 2, 3]` with `complete: false`. That partial value must not be passed to a tool. `complete` is true only when the text is already one JSON value. A complete value can still keep a Windows path separator that `repair_json` would keep.
 
 ```rust
 use argmend::preview_args;
