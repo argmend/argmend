@@ -33,10 +33,13 @@ pub(crate) const LOCAL_REF_CLONE_LIMIT: usize = 32;
 /// Apply a tool schema to an already-parsed value.
 ///
 /// `Ok` means this crate produced a value. It does not mean the schema
-/// accepts that value. An unchanged value can still miss `required`, fail
-/// `format`, or depend on an unresolved `$ref`. A `pattern` mismatch is an
+/// accepts that value. An unchanged value can still miss `required` or
+/// depend on an unresolved `$ref`. `format` and the content keywords are
+/// checked when the schema type includes `string`, and `int64` is checked
+/// on an integer. A format this crate does not know stays `format was not
+/// evaluated`. A `pattern` mismatch is an
 /// error, including inside `oneOf`, `anyOf`, `allOf`, `if`, `not`, and
-/// `contains`, and `format` is still not evaluated.
+/// `contains`.
 ///
 /// A JSON boolean schema `true` returns the value unchanged. `false` is an
 /// error. A string whose text is JSON stays a string when
@@ -150,6 +153,10 @@ fn normalize_child(
     // string still has to be checked, including when `then` and `else`
     // were both absent and the probe never ran.
     deferred_if_pattern(schema, &next)?;
+    string_keyword_refusal(schema, &next)?;
+    if let Some(reason) = property_names_pattern_refusal(schema, &next) {
+        return Err(RepairError::Ambiguous(reason));
+    }
     if next != *value || !rewrites.is_empty() {
         if let Some(reason) = applicator_field_failure(schema, value, &next) {
             return Err(RepairError::Ambiguous(reason));
@@ -1930,6 +1937,9 @@ fn branch_accepts(schema: &Value, value: &Value) -> bool {
     if value.is_string() && unchecked_string_keyword(schema) {
         return false;
     }
+    if string_keyword_refusal(schema, value).is_err() {
+        return false;
+    }
     // A typed miss and a compile failure both reject the branch.
     // `not`, `contains`, and the `if` probe keep the message themselves.
     if pattern_mismatch(schema, value).is_err() {
@@ -1961,10 +1971,16 @@ fn unchecked_string_keyword(schema: &Value) -> bool {
         if key == "pattern" {
             return pattern_is_unchecked(schema);
         }
-        matches!(
+        if key == "format" {
+            return format_is_unchecked(schema);
+        }
+        if matches!(
             key.as_str(),
-            "format" | "contentEncoding" | "contentMediaType" | "contentSchema"
-        ) || (key == "not" && unchecked_string_keyword(child))
+            "contentEncoding" | "contentMediaType" | "contentSchema"
+        ) {
+            return content_keyword_is_unchecked(schema);
+        }
+        key == "not" && unchecked_string_keyword(child)
     })
 }
 
@@ -1977,6 +1993,230 @@ fn pattern_is_unchecked(schema: &Value) -> bool {
         return false;
     }
     !schema_type_names(schema).contains(&"string")
+}
+
+fn format_is_unchecked(schema: &Value) -> bool {
+    schema.get("format").is_some_and(Value::is_string) && schema_type_names(schema).is_empty()
+}
+
+fn content_keyword_is_unchecked(schema: &Value) -> bool {
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    schema_type_names(schema).is_empty()
+        && map.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "contentEncoding" | "contentMediaType" | "contentSchema"
+            )
+        })
+}
+
+fn string_keyword_refusal(schema: &Value, value: &Value) -> Result<(), RepairError> {
+    let types = schema_type_names(schema);
+    if value.is_string() && types.contains(&"string") {
+        if let Some(format) = schema.get("format").and_then(Value::as_str) {
+            match format {
+                "email" => {
+                    if !email_ok(value.as_str().unwrap_or("")) {
+                        return Err(RepairError::Ambiguous("value does not match format".into()));
+                    }
+                }
+                "ipv4" => {
+                    if !ipv4_ok(value.as_str().unwrap_or("")) {
+                        return Err(RepairError::Ambiguous("value does not match format".into()));
+                    }
+                }
+                "int64" => {
+                    return Err(RepairError::Ambiguous("format was not evaluated".into()));
+                }
+                _ => {
+                    return Err(RepairError::Ambiguous("format was not evaluated".into()));
+                }
+            }
+        }
+        content_keyword_refusal(schema, value)?;
+    }
+    if value.is_number()
+        && (types.contains(&"integer") || types.contains(&"number"))
+        && schema.get("format").and_then(Value::as_str) == Some("int64")
+        && !int64_ok(value)
+    {
+        return Err(RepairError::Ambiguous("value does not match format".into()));
+    }
+    Ok(())
+}
+
+fn content_keyword_refusal(schema: &Value, value: &Value) -> Result<(), RepairError> {
+    let Some(text) = value.as_str() else {
+        return Ok(());
+    };
+    if schema.get("contentSchema").is_some() {
+        let media = schema.get("contentMediaType").and_then(Value::as_str);
+        let json_media = matches!(media, Some("application/json" | "text/json"));
+        if schema.get("contentEncoding").is_some() || !json_media {
+            return Err(RepairError::Ambiguous(
+                "contentSchema was not evaluated".into(),
+            ));
+        }
+        let parsed = serde_json::from_str::<Value>(text)
+            .map_err(|_| RepairError::Ambiguous("value does not match contentSchema".into()))?;
+        let child = schema.get("contentSchema").expect("contentSchema");
+        if let Err(err) = normalize_child(&parsed, child, RepairOptions::default()) {
+            let message = err.to_string();
+            if message.contains("contentSchema") {
+                return Err(err);
+            }
+            return Err(RepairError::Ambiguous(format!("contentSchema: {message}")));
+        }
+    }
+    if let Some(encoding) = schema.get("contentEncoding").and_then(Value::as_str) {
+        match encoding {
+            "base64" => {
+                if !base64_ok(text, false) {
+                    return Err(RepairError::Ambiguous(
+                        "value does not match contentEncoding".into(),
+                    ));
+                }
+            }
+            "base64url" => {
+                if !base64_ok(text, true) {
+                    return Err(RepairError::Ambiguous(
+                        "value does not match contentEncoding".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(RepairError::Ambiguous(
+                    "contentEncoding was not evaluated".into(),
+                ));
+            }
+        }
+    }
+    if let Some(media) = schema.get("contentMediaType").and_then(Value::as_str)
+        && !media_type_token(media)
+    {
+        return Err(RepairError::Ambiguous(
+            "contentMediaType was not evaluated".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn email_ok(text: &str) -> bool {
+    let Some((local, domain)) = text.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !local.contains('@')
+        && !local.chars().any(char::is_whitespace)
+        && !domain.chars().any(char::is_whitespace)
+        && domain.contains('.')
+}
+
+fn ipv4_ok(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    parts.iter().all(|part| ipv4_octet(part))
+}
+
+fn ipv4_octet(part: &str) -> bool {
+    if part == "0" {
+        return true;
+    }
+    if part.is_empty() || part.starts_with('0') || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    part.parse::<u16>()
+        .is_ok_and(|number| (1..=255).contains(&number))
+}
+
+fn int64_ok(value: &Value) -> bool {
+    let Some(number) = value.as_number() else {
+        return false;
+    };
+    if number.as_i64().is_some() {
+        return true;
+    }
+    if let Some(number) = number.as_u64() {
+        return number <= i64::MAX as u64;
+    }
+    false
+}
+
+fn base64_ok(text: &str, url: bool) -> bool {
+    if text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let alphabet = if url {
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'=')
+    } else {
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+    };
+    if !text.bytes().all(alphabet) {
+        return false;
+    }
+    let padded = text.contains('=');
+    if url && !padded {
+        return text.len() % 4 != 1;
+    }
+    if !text.len().is_multiple_of(4) {
+        return false;
+    }
+    let rest = text.trim_end_matches('=');
+    let pads = text.len() - rest.len();
+    pads <= 2 && !rest.contains('=')
+}
+
+fn media_type_token(text: &str) -> bool {
+    let Some((left, right)) = text.split_once('/') else {
+        return false;
+    };
+    if right.contains('/') {
+        return false;
+    }
+    media_type_side(left) && media_type_side(right)
+}
+
+fn media_type_side(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    for (count, ch) in chars.enumerate() {
+        if count >= 126 {
+            return false;
+        }
+        if !(ch.is_ascii_alphanumeric()
+            || matches!(ch, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn property_names_pattern_refusal(schema: &Value, value: &Value) -> Option<String> {
+    let obj = value.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let names = schema_view(schema).get("propertyNames")?;
+    let pattern = names.get("pattern")?.as_str()?;
+    let expression = match regex::Regex::new(pattern) {
+        Ok(expression) => expression,
+        Err(_) => return Some("propertyNames pattern was not evaluated".to_string()),
+    };
+    if obj.keys().any(|key| !expression.is_match(key)) {
+        return Some("propertyNames pattern does not match".to_string());
+    }
+    None
 }
 
 fn has_typed_string_pattern(schema: &Value) -> bool {
@@ -2008,11 +2248,14 @@ fn unevaluable_keyword(schema: &Value, enter_applicators: bool) -> bool {
             if key == "pattern" {
                 return pattern_is_unchecked(schema);
             }
+            if key == "format" {
+                return format_is_unchecked(schema);
+            }
             if matches!(
                 key.as_str(),
-                "format" | "contentEncoding" | "contentMediaType" | "contentSchema"
+                "contentEncoding" | "contentMediaType" | "contentSchema"
             ) {
-                return true;
+                return content_keyword_is_unchecked(schema);
             }
             if matches!(key.as_str(), "$ref" | "$dynamicRef") {
                 return true;
@@ -2090,7 +2333,7 @@ fn property_names_refusal(schema: &Value, value: &Value) -> Option<String> {
             Err(_) => return Some("propertyNames pattern was not evaluated".to_string()),
         };
         if obj.keys().any(|key| !expression.is_match(key)) {
-            return Some("coerced value has a property name outside the schema".to_string());
+            return Some("propertyNames pattern does not match".to_string());
         }
         // `branch_accepts` treats a typeless `pattern` as unchecked, so a
         // hit would fail every name. Drop that key. Length and the other

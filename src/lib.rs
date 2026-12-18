@@ -586,9 +586,12 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// Parse `raw`, then apply [`normalize`] when a schema is present.
 ///
 /// `Ok` means this crate produced JSON. It does not mean the schema accepts
-/// that JSON. A value that already fails `required` or `format`, or an
-/// unresolved `$ref`, stays in place when nothing was rewritten. A `pattern`
-/// mismatch is an error, and `format` is still not evaluated. The host still
+/// that JSON. A value that already fails `required`, or an
+/// unresolved `$ref`, stays in place when nothing was rewritten. `format`
+/// and the content keywords are checked when the schema type includes
+/// `string`, and `int64` is checked on an integer. A format this crate does
+/// not know stays `format was not evaluated`. A `pattern`
+/// mismatch is an error. The host still
 /// validates before it runs a tool.
 ///
 /// When the schema property is type string, and not also a number, integer,
@@ -5078,9 +5081,11 @@ mod tests {
         let kept = normalize(&json!("src/a.txt"), &direct).expect("direct hit");
         assert_eq!(kept.value, "src/a.txt");
         let formatted = json!({"type": "string", "format": "date"});
-        let kept = normalize(&json!("b"), &formatted).expect("format");
-        assert_eq!(kept.value, "b");
-        assert!(kept.rewrites.is_empty());
+        let err = normalize(&json!("b"), &formatted).expect_err("format");
+        assert!(
+            err.to_string().contains("format was not evaluated"),
+            "{err}"
+        );
 
         let prefix = json!({
             "prefixItems": [{"type": "string", "pattern": "^a"}]
@@ -6251,16 +6256,12 @@ mod tests {
             "propertyNames": {"pattern": "^.$"}
         });
         let err = normalize(&json!({"ab": "1"}), &schema).expect_err("long");
-        assert_eq!(
-            err.to_string(),
-            "coerced value has a property name outside the schema"
-        );
+        assert_eq!(err.to_string(), "propertyNames pattern does not match");
         let repaired = normalize(&json!({"a": "1"}), &schema).expect("short");
         assert_eq!(repaired.value["a"], 1);
 
-        let already = normalize(&json!({"ab": 1}), &schema).expect("already");
-        assert_eq!(already.value["ab"], 1);
-        assert!(already.rewrites.is_empty());
+        let err = normalize(&json!({"ab": 1}), &schema).expect_err("already");
+        assert_eq!(err.to_string(), "propertyNames pattern does not match");
 
         let invalid = json!({
             "additionalProperties": {"type": "integer"},
@@ -7530,20 +7531,20 @@ mod tests {
         let kept = normalize(&json!("1"), &rival).expect("rival");
         assert_eq!(kept.value, 1);
 
-        let err = normalize(&json!("1"), &json!({"type": "integer", "format": "date"}))
-            .expect_err("format");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let repaired = normalize(&json!("1"), &json!({"type": "integer", "format": "date"}))
+            .expect("format does not block");
+        assert_eq!(repaired.value, 1);
     }
 
     #[test]
     fn content_keywords_are_not_skipped_by_coercion() {
         let encoding = json!({"type": "integer", "contentEncoding": "base64"});
-        let err = normalize(&json!("1"), &encoding).expect_err("encoding");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let repaired = normalize(&json!("1"), &encoding).expect("encoding");
+        assert_eq!(repaired.value, 1);
 
         let media = json!({"type": "integer", "contentMediaType": "text/plain"});
-        let err = normalize(&json!("1"), &media).expect_err("media");
-        assert!(matches!(err, RepairError::Ambiguous(_)), "{err:?}");
+        let repaired = normalize(&json!("1"), &media).expect("media");
+        assert_eq!(repaired.value, 1);
 
         let nested = json!({
             "type": "integer",
@@ -9969,6 +9970,95 @@ mod tests {
         let boolean = json!({"type": "boolean"});
         let repaired = normalize(&json!("TRUE"), &boolean).expect("true");
         assert_eq!(repaired.value, true);
+    }
+
+    #[test]
+    fn format_and_content_keywords_are_evaluated() {
+        let email = json!({"type": "string", "format": "email"});
+        assert_eq!(
+            normalize(&json!("a@b.co"), &email).expect("email").value,
+            "a@b.co"
+        );
+        assert!(
+            normalize(&json!("not-an-email"), &email)
+                .expect_err("email")
+                .to_string()
+                .contains("value does not match format")
+        );
+        let ip = json!({"type": "string", "format": "ipv4"});
+        assert_eq!(
+            normalize(&json!("127.0.0.1"), &ip).expect("ip").value,
+            "127.0.0.1"
+        );
+        assert!(
+            normalize(&json!("999.1.1.1"), &ip)
+                .expect_err("ip")
+                .to_string()
+                .contains("value does not match format")
+        );
+        let int64 = json!({"type": "integer", "format": "int64"});
+        assert_eq!(normalize(&json!("1"), &int64).expect("int64").value, 1);
+        assert!(
+            normalize(&json!(9223372036854775808u64), &int64)
+                .expect_err("huge")
+                .to_string()
+                .contains("format")
+        );
+        let date = json!({"type": "string", "format": "date"});
+        assert!(
+            normalize(&json!("b"), &date)
+                .expect_err("date")
+                .to_string()
+                .contains("format was not evaluated")
+        );
+        let custom = json!({"type": "string", "format": "email-address-custom"});
+        assert!(
+            normalize(&json!("a@b.co"), &custom)
+                .expect_err("custom")
+                .to_string()
+                .contains("format was not evaluated")
+        );
+        let b64 = json!({"type": "string", "contentEncoding": "base64"});
+        assert_eq!(normalize(&json!("YQ=="), &b64).expect("b64").value, "YQ==");
+        assert!(
+            normalize(&json!("!!!"), &b64)
+                .expect_err("b64")
+                .to_string()
+                .contains("contentEncoding")
+        );
+        let url = json!({"type": "string", "contentEncoding": "base64url"});
+        assert_eq!(normalize(&json!("YQ"), &url).expect("url").value, "YQ");
+        assert!(
+            normalize(&json!("!!!"), &url)
+                .expect_err("url")
+                .to_string()
+                .contains("contentEncoding")
+        );
+        let plain = json!({"type": "string", "contentMediaType": "text/plain"});
+        assert_eq!(normalize(&json!("hi"), &plain).expect("plain").value, "hi");
+        let content = json!({
+            "type": "string",
+            "contentMediaType": "application/json",
+            "contentSchema": {"type": "integer"}
+        });
+        let err = normalize(&json!("nope"), &content).expect_err("content");
+        assert!(err.to_string().contains("contentSchema"), "{err}");
+        assert_eq!(normalize(&json!("1"), &content).expect("kept").value, "1");
+    }
+
+    #[test]
+    fn an_unchanged_value_still_checks_property_names() {
+        let schema = json!({"propertyNames": {"pattern": "^a"}});
+        let err = normalize(&json!({"b": 1}), &schema).expect_err("miss");
+        assert!(err.to_string().contains("propertyNames"), "{err}");
+        assert_eq!(
+            normalize(&json!({"a": 1}), &schema).expect("hit").value["a"],
+            1
+        );
+        let length = json!({"propertyNames": {"maxLength": 1}});
+        let kept = normalize(&json!({"ab": 1}), &length).expect("length");
+        assert_eq!(kept.value["ab"], 1);
+        assert!(kept.rewrites.is_empty());
     }
 
     fn path_schema() -> Value {

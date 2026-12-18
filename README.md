@@ -169,9 +169,9 @@ fn main() {
 
 `Ok` from `repair_args` means Argmend produced JSON. It does not mean the schema accepts that JSON. Validate the value before you run the tool.
 
-A pure local `#/$defs` or `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`, are not. A typed string `pattern` on that schema object is an error when the text does not match. `propertyNames.pattern` is checked when a value is rewritten. A rewritten name that misses it is an error. An unchanged value keeps a name that misses the pattern. `propertyNames.format` stays `propertyNames format was not evaluated`. `format` and the content keywords are not evaluated.
+A pure local `#/$defs` or `#/definitions` ref is resolved. Any other `$ref`, and `$dynamicRef`, are not. A typed string `pattern` on that schema object is an error when the text does not match. `propertyNames.pattern` is checked whether or not the value was rewritten. `propertyNames.format` stays `propertyNames format was not evaluated`. `format` and the content keywords are checked when the schema type includes `string`, and `int64` is checked on an integer. A value that fails them is an error. A format that this crate does not know stays `format was not evaluated`.
 
-A `format` or content-keyword failure stays in place when nothing else was rewritten. A `pattern` mismatch does not.
+A `pattern` mismatch does not stay in place.
 
 ## Contributing
 

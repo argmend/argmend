@@ -1580,6 +1580,42 @@ proptest! {
     }
 }
 
+fn ipv4_reason(text: &str, bad: bool) -> Option<String> {
+    let schema = json!({"type": "string", "format": "ipv4"});
+    match normalize(&json!(text), &schema) {
+        Ok(repaired) if !bad && repaired.value == text => None,
+        Err(err) if bad && err.to_string().contains("value does not match format") => None,
+        other => Some(format!("{text} -> {other:?}")),
+    }
+}
+
+#[test]
+fn neighbor_format_and_property_names() {
+    assert_eq!(ipv4_reason("999.1.1.1", true), None);
+    assert_eq!(ipv4_reason("127.0.0.1", false), None);
+    let date = json!({"type": "string", "format": "date"});
+    let err = normalize(&json!("b"), &date).expect_err("date");
+    assert!(
+        err.to_string().contains("format was not evaluated"),
+        "{err}"
+    );
+    let names = json!({"propertyNames": {"pattern": "^a"}});
+    assert!(normalize(&json!({"b": 1}), &names).is_err());
+    assert!(normalize(&json!({"a": 1}), &names).is_ok());
+    let length = json!({"propertyNames": {"maxLength": 1}});
+    assert!(normalize(&json!({"ab": 1}), &length).is_ok());
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_bad_ipv4_octet_is_rejected(octet in 0u16..300u16) {
+        let text = format!("999.1.1.{octet}");
+        prop_assert_eq!(ipv4_reason(&text, true), None);
+    }
+}
+
 fn triple_quote_reason(raw: &str, expected: &str) -> Option<String> {
     match repair_json(raw) {
         RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
