@@ -1515,33 +1515,28 @@ fn brace_after_escaped_quote_closes(chars: &[char], brace: usize, later: &mut La
     }
 }
 
-/// `"name"` or `"_n"` with optional ASCII spaces, then `:`.
+/// `"name"`, `"_n"`, `"content-type"`, `"file.path"`, or `"owner's"`,
+/// with optional ASCII spaces, then `:`. A leading `$` is not a key.
 fn quote_starts_key(chars: &[char], quote: usize) -> bool {
     if chars.get(quote) != Some(&'"') {
         return false;
     }
-    let mut index = quote + 1;
+    let index = quote + 1;
     let Some(first) = chars.get(index).copied() else {
         return false;
     };
     if !(first.is_ascii_alphabetic() || first == '_') {
         return false;
     }
-    index += 1;
-    while chars
-        .get(index)
-        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-    {
-        index += 1;
-    }
-    if chars.get(index) != Some(&'"') {
+    let end = bare_word_end(chars, index);
+    if chars.get(end) != Some(&'"') {
         return false;
     }
-    index += 1;
-    while chars.get(index).is_some_and(|ch| ch.is_ascii_whitespace()) {
-        index += 1;
+    let mut after = end + 1;
+    while chars.get(after).is_some_and(|ch| ch.is_ascii_whitespace()) {
+        after += 1;
     }
-    chars.get(index) == Some(&':')
+    chars.get(after) == Some(&':')
 }
 
 fn could_be_path_prefix(body: &[char]) -> bool {
@@ -3524,19 +3519,20 @@ fn is_word_apostrophe(ch: char) -> bool {
     ch == '\'' || ch == '\u{2019}'
 }
 
-fn bare_word_end(chars: &[char], start: usize) -> usize {
+fn bare_word_end_by(len: usize, at: impl Fn(usize) -> Option<char>, start: usize) -> usize {
     let mut index = start + 1;
-    let len = chars.len();
-    while index < len && (chars[index].is_alphanumeric() || chars[index] == '_') {
+    while index < len && at(index).is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
         index += 1;
     }
     loop {
+        let connector = at(index);
+        let next = at(index + 1);
         if index + 1 < len
-            && (chars[index] == '-' || chars[index] == '.' || is_word_apostrophe(chars[index]))
-            && (chars[index + 1].is_alphanumeric() || chars[index + 1] == '_')
+            && connector.is_some_and(|ch| ch == '-' || ch == '.' || is_word_apostrophe(ch))
+            && next.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
         {
             index += 1;
-            while index < len && (chars[index].is_alphanumeric() || chars[index] == '_') {
+            while index < len && at(index).is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
                 index += 1;
             }
         } else {
@@ -3544,6 +3540,10 @@ fn bare_word_end(chars: &[char], start: usize) -> usize {
         }
     }
     index
+}
+
+fn bare_word_end(chars: &[char], start: usize) -> usize {
+    bare_word_end_by(chars.len(), |index| chars.get(index).copied(), start)
 }
 
 fn value_position(chars: &[char], index: usize) -> bool {
@@ -4560,14 +4560,14 @@ fn key_starts_at(chars: &[(usize, char)], index: usize) -> bool {
     }
     if index > 0 {
         let prev = chars[index - 1].1;
-        if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '-' | '\\' | '/' | '.' | ':') {
+        if prev.is_ascii_alphanumeric()
+            || matches!(prev, '_' | '-' | '\\' | '/' | '.' | ':')
+            || is_word_apostrophe(prev)
+        {
             return false;
         }
     }
-    let mut end = index;
-    while end < chars.len() && (chars[end].1.is_ascii_alphanumeric() || chars[end].1 == '_') {
-        end += 1;
-    }
+    let end = bare_word_end_by(chars.len(), |at| chars.get(at).map(|pair| pair.1), index);
     let word: String = chars[index..end].iter().map(|(_, ch)| *ch).collect();
     let mut colon = end;
     while colon < chars.len() && chars[colon].1.is_ascii_whitespace() {

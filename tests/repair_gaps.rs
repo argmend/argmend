@@ -2064,3 +2064,153 @@ proptest! {
         prop_assert_eq!(example_remote_ref(&label), None);
     }
 }
+
+#[test]
+fn a_hyphenated_or_dotted_key_ends_a_string_phrase() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "note": {"type": "string"},
+            "file-path": {"type": "integer"},
+            "file.path": {"type": "integer"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: 42, file-path: 1}",
+        Some(&schema),
+    ))
+    .expect("file-path");
+    assert_eq!(repaired.value["note"], 42);
+    assert_eq!(repaired.value["file-path"], 1);
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: 42, file-path : 1}",
+        Some(&schema),
+    ))
+    .expect("space before colon");
+    assert_eq!(repaired.value["note"], 42);
+    assert_eq!(repaired.value["file-path"], 1);
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: 42, file.path: 1}",
+        Some(&schema),
+    ))
+    .expect("file.path");
+    assert_eq!(repaired.value["note"], 42);
+    assert_eq!(repaired.value["file.path"], 1);
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        r"{note: see C:\temp, timeout: 3}",
+        Some(&schema),
+    ))
+    .expect("drive");
+    assert_eq!(repaired.value["note"], "see C:\\temp");
+    assert_eq!(repaired.value["timeout"], 3);
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: see http://example.com/a, timeout: 3}",
+        Some(&schema),
+    ))
+    .expect("scheme");
+    assert_eq!(repaired.value["note"], "see http://example.com/a");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
+fn an_escaped_quote_closes_before_a_hyphenated_key() {
+    match repair_json(r#"{"a":"ends \","content-type":1}"#) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            assert_eq!(value["a"], "ends \\");
+            assert_eq!(value["content-type"], 1);
+        }
+        other => panic!("content-type -> {other:?}"),
+    }
+    match repair_json("{\"a\":\"ends \\\",\"content-type\"\t:1}") {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            assert_eq!(value["a"], "ends \\");
+            assert_eq!(value["content-type"], 1);
+        }
+        other => panic!("tab before colon -> {other:?}"),
+    }
+}
+
+#[test]
+fn a_apostrophe_key_ends_a_phrase_and_closes_a_quote() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "note": {"type": "string"},
+            "owner's": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: 42, owner's: 1}",
+        Some(&schema),
+    ))
+    .expect("apostrophe");
+    assert_eq!(repaired.value["note"], 42);
+    assert_eq!(repaired.value["owner's"], 1);
+    match repair_json(r#"{"a":"ends \","owner's":1}"#) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            assert_eq!(value["a"], "ends \\");
+            assert_eq!(value["owner's"], 1);
+        }
+        other => panic!("owner's -> {other:?}"),
+    }
+}
+
+fn connector_key_visible(key: &str) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "note": {"type": "string"},
+            key: {"type": "integer"}
+        }
+    });
+    let raw = format!("{{note: 42, {key}: 1}}");
+    match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+        Ok(repaired) => {
+            if repaired.value.get("note") != Some(&json!(42)) {
+                return Some(format!("{raw} note -> {}", repaired.value));
+            }
+            if repaired.value.get(key) != Some(&json!(1)) {
+                return Some(format!("{raw} {key} -> {}", repaired.value));
+            }
+        }
+        Err(err) => return Some(format!("{raw} -> {err}")),
+    }
+    let quoted = format!(r#"{{"a":"ends \","{key}":1}}"#);
+    match repair_json(&quoted) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            if value.get("a").and_then(Value::as_str) != Some("ends \\") {
+                return Some(format!("{quoted} a -> {value}"));
+            }
+            if value.get(key) != Some(&json!(1)) {
+                return Some(format!("{quoted} {key} -> {value}"));
+            }
+            None
+        }
+        other => Some(format!("{quoted} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_connector_key_is_visible(
+        head in "[a-z]{2,4}",
+        mark in "[-.']",
+        tail in "[a-z]{1,4}",
+    ) {
+        let key = format!("{head}{mark}{tail}");
+        prop_assume!(!matches!(
+            key.as_str(),
+            "note" | "timeout" | "true" | "false" | "null"
+        ));
+        prop_assert_eq!(connector_key_visible(&key), None);
+    }
+}
