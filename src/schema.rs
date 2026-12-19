@@ -4148,7 +4148,10 @@ fn coerce(value: &Value, schema: &Value, rewrites: &mut Vec<Rewrite>) -> Value {
         ));
         return Value::Null;
     }
+    let digit_is_numeric =
+        matches!(text, "0" | "1") && (types.contains(&"integer") || types.contains(&"number"));
     if types.contains(&"boolean")
+        && !digit_is_numeric
         && let Some((word, bit)) = boolean_word(text)
     {
         rewrites.push(rewrite(

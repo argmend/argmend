@@ -2466,3 +2466,87 @@ proptest! {
         prop_assert_eq!(triple_quote_reason(&raw, &expected), None);
     }
 }
+
+#[test]
+fn a_boolean_digit_does_not_win_over_integer() {
+    for types in [json!(["boolean", "integer"]), json!(["integer", "boolean"])] {
+        let schema = json!({"type": types});
+        let one = normalize(&json!("1"), &schema).expect("1");
+        assert_eq!(one.value, 1, "{types}");
+        assert!(
+            one.rewrites
+                .iter()
+                .any(|item| item.detail == "integer string 1"),
+            "{types} {:?}",
+            one.rewrites
+        );
+        let zero = normalize(&json!("0"), &schema).expect("0");
+        assert_eq!(zero.value, 0, "{types}");
+        assert!(
+            zero.rewrites
+                .iter()
+                .any(|item| item.detail == "integer string 0"),
+            "{types} {:?}",
+            zero.rewrites
+        );
+        assert_eq!(normalize(&json!("2"), &schema).expect("2").value, 2);
+        let yes = normalize(&json!("yes"), &schema).expect("yes");
+        assert_eq!(yes.value, true);
+        assert!(
+            yes.rewrites
+                .iter()
+                .any(|item| item.detail == "boolean string yes"),
+            "{:?}",
+            yes.rewrites
+        );
+    }
+    let boolean = json!({"type": "boolean"});
+    let one = normalize(&json!("1"), &boolean).expect("boolean 1");
+    assert_eq!(one.value, true);
+    assert!(
+        one.rewrites
+            .iter()
+            .any(|item| item.detail == "boolean string 1"),
+        "{:?}",
+        one.rewrites
+    );
+    let zero = normalize(&json!("0"), &boolean).expect("boolean 0");
+    assert_eq!(zero.value, false);
+    assert!(
+        zero.rewrites
+            .iter()
+            .any(|item| item.detail == "boolean string 0"),
+        "{:?}",
+        zero.rewrites
+    );
+    let branch = json!({
+        "anyOf": [{"type": "integer"}, {"type": "boolean"}]
+    });
+    let one = normalize(&json!("1"), &branch).expect("anyOf 1");
+    assert_eq!(one.value, "1");
+    assert!(one.rewrites.is_empty(), "{:?}", one.rewrites);
+    let zero = normalize(&json!("0"), &branch).expect("anyOf 0");
+    assert_eq!(zero.value, "0");
+    assert!(zero.rewrites.is_empty(), "{:?}", zero.rewrites);
+
+    let number = json!({"type": ["number", "boolean"]});
+    let zero = normalize(&json!("0"), &number).expect("number 0");
+    assert_eq!(zero.value, 0);
+    assert!(!zero.value.is_boolean());
+    assert!(
+        zero.rewrites
+            .iter()
+            .any(|item| item.detail == "number string 0"),
+        "{:?}",
+        zero.rewrites
+    );
+    let one = normalize(&json!("1"), &number).expect("number 1");
+    assert_eq!(one.value.as_f64(), Some(1.0));
+    assert!(
+        one.rewrites
+            .iter()
+            .any(|item| item.detail == "number string 1"),
+        "{:?}",
+        one.rewrites
+    );
+}
