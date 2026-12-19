@@ -506,6 +506,44 @@ fn a_remote_ref_is_not_fetched() {
 }
 
 #[test]
+fn issue_328_a_media_type_may_include_parameters() {
+    for media in [
+        "application/json",
+        "text/plain",
+        "application/vnd.github+json",
+        "application/json; charset=utf-8",
+        "text/plain;charset=UTF-8",
+        "application/json; charset=\"utf-8\"",
+        "application/json; charset=utf-8; boundary=foo",
+        "text/plain; charset",
+    ] {
+        let schema = json!({"type": "string", "contentMediaType": media});
+        let value = value_of(norm(&json!("hi"), &schema), media);
+        assert_eq!(value, "hi", "#328 {media}");
+    }
+    for media in ["not-a-type", "application/json; charset=\""] {
+        let schema = json!({"type": "string", "contentMediaType": media});
+        let err = err_of(norm(&json!("hi"), &schema), media);
+        assert_eq!(err, "contentMediaType was not evaluated", "#328 {media}");
+    }
+    let charset = json!({
+        "type": "string",
+        "contentMediaType": "application/json; charset=utf-8",
+        "contentSchema": {"type": "object"}
+    });
+    let err = err_of(norm(&json!("{}"), &charset), "#328 contentSchema");
+    assert_eq!(err, "contentSchema was not evaluated");
+    let exact = json!({
+        "type": "string",
+        "contentMediaType": "application/json",
+        "contentSchema": {"type": "integer"}
+    });
+    assert_eq!(value_of(norm(&json!("1"), &exact), "#328 exact"), "1");
+    let missed = err_of(norm(&json!("nope"), &exact), "#328 exact miss");
+    assert!(missed.contains("contentSchema"), "#328 {missed}");
+}
+
+#[test]
 fn the_three_switches_stay_off() {
     let options = RepairOptions::default();
     assert!(!options.embedded_json);
