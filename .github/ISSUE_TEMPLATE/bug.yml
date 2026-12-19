@@ -1,31 +1,32 @@
 name: Bug
-description: A repair result that is wrong
+description: A repair result that contradicts the closed contract
 labels: [bug]
 body:
+  - type: textarea
+    id: sentence
+    attributes:
+      label: Contract sentence
+      description: Copy the sentence from the Closed contract section of ROADMAP.md, the repair_json docs, or the repair_args docs. A sentence you want changed is not a bug.
+    validations:
+      required: true
   - type: textarea
     id: input
     attributes:
       label: Input
-      description: The exact string passed to repair_json or repair_args. Include the schema when you used one.
+      description: The exact string or JSON, the schema when you used one, and the crate version.
     validations:
       required: true
   - type: textarea
     id: result
     attributes:
       label: Result
-      description: Valid, Repaired, Unfixable, or Ambiguous, and the value or message.
+      description: Valid, Repaired, Unfixable, or Ambiguous, and the value or the message.
     validations:
       required: true
   - type: textarea
-    id: expected
+    id: test
     attributes:
-      label: Expected
-    validations:
-      required: true
-  - type: input
-    id: version
-    attributes:
-      label: Crate version
-      placeholder: "0.2.8"
+      label: Contract test
+      description: The test in tests/closed_contract.rs that is red on this input, or the assertion that should be red. The host rejected the tool call is not this field.
     validations:
       required: true
