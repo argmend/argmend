@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.2](https://github.com/argmend/argmend/compare/v0.5.1...v0.5.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* keep valid strings and schema siblings ([#319](https://github.com/argmend/argmend/issues/319)) ([6472893](https://github.com/argmend/argmend/commit/64728935ea7e493dd924c0327afc1c9e6393d52f))
+* repair tool-call text, schema checks, and previews ([#317](https://github.com/argmend/argmend/issues/317)) ([e438ac0](https://github.com/argmend/argmend/commit/e438ac014324289890b5815069486a564ddd6c07))
+* scan typed keys, JSON numbers, and unwrapped schemas ([#320](https://github.com/argmend/argmend/issues/320)) ([a9b6cfe](https://github.com/argmend/argmend/commit/a9b6cfea47ef3c0de280700d34f30f475720c0c6))
+
 ## [0.5.1](https://github.com/argmend/argmend/compare/v0.5.0...v0.5.1) (2026-12-18)
 
 
