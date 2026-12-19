@@ -1082,7 +1082,10 @@ fn unicode_padding_repairs_once() {
     };
     assert_eq!(value, json!({"a": 1}));
     let text = serde_json::to_string(&value).expect("serialize");
-    assert!(matches!(repair_json(&text), RepairOutcome::Valid(_)));
+    match repair_json(&text) {
+        RepairOutcome::Valid(again) => assert_eq!(again, value),
+        other => panic!("second pass {other:?}"),
+    }
 }
 
 #[test]
@@ -1182,8 +1185,12 @@ fn a_string_property_is_not_an_object_after_all_of() {
         "type": "object",
         "unevaluatedProperties": false
     });
-    let value = json!({"a": null, "b": {"a": null, "n": "1"}});
-    assert!(normalize(&value, &schema).is_err());
+    let value = json!({"b": {"n": "1"}});
+    let err = normalize(&value, &schema).expect_err("string is not an object");
+    assert_eq!(
+        err.to_string(),
+        "/b: coerced value does not match the schema type"
+    );
 }
 
 proptest! {
@@ -1621,10 +1628,15 @@ fn neighbor_format_and_property_names() {
         "{err}"
     );
     let names = json!({"propertyNames": {"pattern": "^a"}});
-    assert!(normalize(&json!({"b": 1}), &names).is_err());
-    assert!(normalize(&json!({"a": 1}), &names).is_ok());
+    let missed = normalize(&json!({"b": 1}), &names).expect_err("pattern miss");
+    assert_eq!(missed.to_string(), "propertyNames pattern does not match");
+    let hit = normalize(&json!({"a": 1}), &names).expect("pattern hit");
+    assert_eq!(hit.value, json!({"a": 1}));
+    assert!(hit.rewrites.is_empty());
     let length = json!({"propertyNames": {"maxLength": 1}});
-    assert!(normalize(&json!({"ab": 1}), &length).is_ok());
+    let kept = normalize(&json!({"ab": 1}), &length).expect("unchanged length");
+    assert_eq!(kept.value, json!({"ab": 1}));
+    assert!(kept.rewrites.is_empty());
 }
 
 proptest! {
