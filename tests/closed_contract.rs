@@ -485,6 +485,44 @@ fn issue_336_pattern_properties_do_not_start_the_walk() {
 }
 
 #[test]
+fn issue_335_an_unevaluable_property_name_keyword_is_reported() {
+    let format = json!({"propertyNames": {"format": "uuid"}});
+    let err = err_of(norm(&json!({"a": "ok"}), &format), "#335 format");
+    assert_eq!(err, "propertyNames format was not evaluated");
+    let description = json!({"propertyNames": {"description": "names"}});
+    let err = err_of(norm(&json!({"a": "ok"}), &description), "#335 description");
+    assert_eq!(err, "propertyNames description was not evaluated");
+    let both = json!({"propertyNames": {"maxLength": 1, "description": "names"}});
+    let err = err_of(
+        norm(&json!({"ab": 1}), &both),
+        "#335 maxLength and description",
+    );
+    assert_eq!(err, "propertyNames description was not evaluated");
+    let media = json!({"propertyNames": {"contentMediaType": "text/plain"}});
+    let err = err_of(norm(&json!({"a": "ok"}), &media), "#335 media");
+    assert_eq!(err, "propertyNames contentMediaType was not evaluated");
+    assert_eq!(
+        value_of(norm(&json!({}), &format), "#335 empty"),
+        json!({}),
+        "#335 an empty object stays Ok"
+    );
+    let pattern = json!({"propertyNames": {"pattern": "^a"}});
+    let miss = err_of(norm(&json!({"b": 1}), &pattern), "#335 pattern miss");
+    assert_eq!(miss, "propertyNames pattern does not match");
+    assert_eq!(
+        value_of(norm(&json!({"a": 1}), &pattern), "#335 pattern hit")["a"],
+        1
+    );
+    let rewritten = json!({
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+        "propertyNames": {"format": "uuid"}
+    });
+    let err = err_of(norm(&json!({"a": "1"}), &rewritten), "#335 rewritten");
+    assert_eq!(err, "propertyNames format was not evaluated");
+}
+
+#[test]
 fn issue_335_length_on_an_unchanged_object_stays_ok() {
     let schema = json!({
         "type": "object",
