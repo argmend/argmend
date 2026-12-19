@@ -1,0 +1,23 @@
+name: Amendment
+description: A request to replace a contract sentence
+body:
+  - type: textarea
+    id: sentence
+    attributes:
+      label: Contract sentence to replace
+      description: Copy the sentence from the Closed contract section of ROADMAP.md, the repair_json docs, or the repair_args docs. A consume pass must not open this issue. This crate does not treat an amendment as a defect.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed
+    attributes:
+      label: Proposed sentence
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: Why the current sentence is wrong for a caller.
+    validations:
+      required: true
