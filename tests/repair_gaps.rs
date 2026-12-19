@@ -2308,6 +2308,25 @@ fn a_dotted_key_keeps_the_following_seconds() {
 }
 
 #[test]
+fn a_non_ascii_key_keeps_the_following_seconds() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "aé": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{aé: n, timeout: 3s}",
+        Some(&schema),
+    ))
+    .expect("aé");
+    assert_eq!(repaired.value["aé"], "n");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
 fn a_string_property_quotes_a_non_json_number() {
     let schema = json!({
         "type": "object",
@@ -2551,6 +2570,10 @@ fn a_boolean_digit_does_not_win_over_integer() {
         "{:?}",
         one.rewrites
     );
+    let with_string = json!({"type": ["string", "boolean", "integer"]});
+    let kept = normalize(&json!("1"), &with_string).expect("string union");
+    assert_eq!(kept.value, "1");
+    assert!(kept.rewrites.is_empty(), "{:?}", kept.rewrites);
 }
 
 #[test]

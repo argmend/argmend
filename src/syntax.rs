@@ -5992,6 +5992,12 @@ mod tests {
         assert_eq!(super::number_token_len("1e+2"), "1e+2".len());
         assert_eq!(super::number_token_len("1."), 2);
         assert_eq!(super::number_token_len("1e"), 1);
+        assert_eq!(super::number_token_len("-"), 1);
+        assert_eq!(super::number_token_len("+12"), 0);
+        assert_eq!(
+            super::number_token_len("-1.2.3"),
+            super::number_token_len("-1.2")
+        );
     }
 
     #[test]
