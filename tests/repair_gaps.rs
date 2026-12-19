@@ -2550,3 +2550,54 @@ fn a_boolean_digit_does_not_win_over_integer() {
         one.rewrites
     );
 }
+
+#[test]
+fn a_repeated_spelling_is_one_enum_member() {
+    let repeated = json!({
+        "type": "string",
+        "const": "list",
+        "enum": ["list"]
+    });
+    let repaired = normalize(&json!("LIST"), &repeated).expect("const");
+    assert_eq!(repaired.value, "list");
+    assert!(
+        repaired
+            .rewrites
+            .iter()
+            .any(|item| item.detail == "enum list"),
+        "{:?}",
+        repaired.rewrites
+    );
+
+    let twice = json!({"type": "string", "enum": ["list", "list"]});
+    assert_eq!(
+        normalize(&json!("LIST"), &twice).expect("twice").value,
+        "list"
+    );
+
+    let mixed = json!({"type": "string", "enum": ["list", "List"]});
+    let repaired = normalize(&json!("LIST"), &mixed).expect("mixed");
+    assert_eq!(repaired.value, "LIST");
+    assert!(repaired.rewrites.is_empty(), "{:?}", repaired.rewrites);
+
+    let both = json!({
+        "type": "string",
+        "const": "list",
+        "enum": ["list", "List"]
+    });
+    let repaired = normalize(&json!("LIST"), &both).expect("const and two spellings");
+    assert_eq!(repaired.value, "LIST");
+    assert!(repaired.rewrites.is_empty(), "{:?}", repaired.rewrites);
+
+    let same = json!({"type": "string", "enum": ["List", "List"]});
+    let repaired = normalize(&json!("list"), &same).expect("List");
+    assert_eq!(repaired.value, "List");
+    assert!(
+        repaired
+            .rewrites
+            .iter()
+            .any(|item| item.detail == "enum List"),
+        "{:?}",
+        repaired.rewrites
+    );
+}

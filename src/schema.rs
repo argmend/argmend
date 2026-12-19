@@ -4376,8 +4376,8 @@ fn one_ascii_case_member(schema: &Value, text: &str) -> Option<String> {
         if !word.eq_ignore_ascii_case(text) {
             return true;
         }
-        if matched.is_some() {
-            return false;
+        if let Some(existing) = &matched {
+            return existing == word;
         }
         matched = Some(word.to_string());
         true
