@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use argmend::{RepairOutcome, RepairRequest, normalize, preview_args, repair_args, repair_json};
+use argmend::{
+    RepairError, RepairOutcome, RepairRequest, normalize, preview_args, repair_args, repair_json,
+};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -2063,4 +2065,643 @@ proptest! {
     fn an_example_remote_ref_does_not_fail_normalize(label in "[a-z]{1,4}") {
         prop_assert_eq!(example_remote_ref(&label), None);
     }
+}
+
+#[test]
+fn a_hyphenated_or_dotted_key_ends_a_string_phrase() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "note": {"type": "string"},
+            "file-path": {"type": "integer"},
+            "file.path": {"type": "integer"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: 42, file-path: 1}",
+        Some(&schema),
+    ))
+    .expect("file-path");
+    assert_eq!(repaired.value["note"], 42);
+    assert_eq!(repaired.value["file-path"], 1);
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: 42, file-path : 1}",
+        Some(&schema),
+    ))
+    .expect("space before colon");
+    assert_eq!(repaired.value["note"], 42);
+    assert_eq!(repaired.value["file-path"], 1);
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: 42, file.path: 1}",
+        Some(&schema),
+    ))
+    .expect("file.path");
+    assert_eq!(repaired.value["note"], 42);
+    assert_eq!(repaired.value["file.path"], 1);
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        r"{note: see C:\temp, timeout: 3}",
+        Some(&schema),
+    ))
+    .expect("drive");
+    assert_eq!(repaired.value["note"], "see C:\\temp");
+    assert_eq!(repaired.value["timeout"], 3);
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: see http://example.com/a, timeout: 3}",
+        Some(&schema),
+    ))
+    .expect("scheme");
+    assert_eq!(repaired.value["note"], "see http://example.com/a");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
+fn an_escaped_quote_closes_before_a_hyphenated_key() {
+    match repair_json(r#"{"a":"ends \","content-type":1}"#) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            assert_eq!(value["a"], "ends \\");
+            assert_eq!(value["content-type"], 1);
+        }
+        other => panic!("content-type -> {other:?}"),
+    }
+    match repair_json("{\"a\":\"ends \\\",\"content-type\"\t:1}") {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            assert_eq!(value["a"], "ends \\");
+            assert_eq!(value["content-type"], 1);
+        }
+        other => panic!("tab before colon -> {other:?}"),
+    }
+}
+
+#[test]
+fn a_apostrophe_key_ends_a_phrase_and_closes_a_quote() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "note": {"type": "string"},
+            "owner's": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{note: 42, owner's: 1}",
+        Some(&schema),
+    ))
+    .expect("apostrophe");
+    assert_eq!(repaired.value["note"], 42);
+    assert_eq!(repaired.value["owner's"], 1);
+    match repair_json(r#"{"a":"ends \","owner's":1}"#) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            assert_eq!(value["a"], "ends \\");
+            assert_eq!(value["owner's"], 1);
+        }
+        other => panic!("owner's -> {other:?}"),
+    }
+}
+
+fn connector_key_visible(key: &str) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "note": {"type": "string"},
+            key: {"type": "integer"}
+        }
+    });
+    let raw = format!("{{note: 42, {key}: 1}}");
+    match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+        Ok(repaired) => {
+            if repaired.value.get("note") != Some(&json!(42)) {
+                return Some(format!("{raw} note -> {}", repaired.value));
+            }
+            if repaired.value.get(key) != Some(&json!(1)) {
+                return Some(format!("{raw} {key} -> {}", repaired.value));
+            }
+        }
+        Err(err) => return Some(format!("{raw} -> {err}")),
+    }
+    let quoted = format!(r#"{{"a":"ends \","{key}":1}}"#);
+    match repair_json(&quoted) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => {
+            if value.get("a").and_then(Value::as_str) != Some("ends \\") {
+                return Some(format!("{quoted} a -> {value}"));
+            }
+            if value.get(key) != Some(&json!(1)) {
+                return Some(format!("{quoted} {key} -> {value}"));
+            }
+            None
+        }
+        other => Some(format!("{quoted} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_connector_key_is_visible(
+        head in "[a-z]{2,4}",
+        mark in "[-.']",
+        tail in "[a-z]{1,4}",
+        seconds in 1u8..20,
+    ) {
+        let key = format!("{head}{mark}{tail}");
+        prop_assume!(!matches!(
+            key.as_str(),
+            "note" | "timeout" | "true" | "false" | "null"
+        ));
+        prop_assert_eq!(connector_key_visible(&key), None);
+        prop_assert_eq!(connector_key_keeps_seconds(&key, seconds), None);
+    }
+}
+
+fn connector_key_keeps_seconds(key: &str, seconds: u8) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            key: {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let raw = format!("{{{key}: a.txt, timeout: {seconds}s}}");
+    let number = Value::from(seconds);
+    match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+        Ok(repaired) => {
+            if repaired.value.get(key).and_then(Value::as_str) != Some("a.txt") {
+                return Some(format!("{raw} {key} -> {}", repaired.value));
+            }
+            if repaired.value.get("timeout") != Some(&number) {
+                return Some(format!("{raw} timeout -> {}", repaired.value));
+            }
+            None
+        }
+        Err(err) => Some(format!("{raw} -> {err}")),
+    }
+}
+
+#[test]
+fn a_hyphenated_key_does_not_drop_the_later_integer() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "file-path": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{file-path: a.txt, timeout: 3s}",
+        Some(&schema),
+    ))
+    .expect("file-path");
+    assert_eq!(repaired.value["file-path"], "a.txt");
+    assert_eq!(repaired.value["timeout"], 3);
+    let dollars = json!({
+        "type": "object",
+        "properties": {"$timeout": {"type": "integer"}}
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{$timeout: 3s}",
+        Some(&dollars),
+    ))
+    .expect("$timeout");
+    assert_eq!(repaired.value["$timeout"], 3);
+    let both = json!({
+        "type": "object",
+        "properties": {
+            "$label": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{$label: hi, timeout: 3s}",
+        Some(&both),
+    ))
+    .expect("$label");
+    assert_eq!(repaired.value["$label"], "hi");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
+fn a_dotted_key_keeps_the_following_seconds() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "retry.count": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{retry.count: n, timeout: 3s}",
+        Some(&schema),
+    ))
+    .expect("retry.count");
+    assert_eq!(repaired.value["retry.count"], "n");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
+fn a_non_ascii_key_keeps_the_following_seconds() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "aé": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{aé: n, timeout: 3s}",
+        Some(&schema),
+    ))
+    .expect("aé");
+    assert_eq!(repaired.value["aé"], "n");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
+fn a_string_property_quotes_a_non_json_number() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"note": {"type": "string"}}
+    });
+    let note = |raw: &str| repair_args(&RepairRequest::new("tool", raw, Some(&schema))).expect(raw);
+    assert_eq!(note("{note: 1.2.3}").value["note"], "1.2.3");
+    assert_eq!(note("{note: 1-2}").value["note"], "1-2");
+    assert_eq!(note("{note: 01}").value["note"], "01");
+    assert_eq!(note("{note: 00}").value["note"], "00");
+    assert_eq!(note("{note: 42}").value["note"], 42);
+    let scientific = note("{note: 1e-2}");
+    assert_eq!(scientific.value["note"].as_f64(), Some(0.01));
+    assert!(scientific.value["note"].as_str().is_none());
+    assert_eq!(note("{note: 1e+2}").value["note"].as_f64(), Some(100.0));
+    let dotted = note("{note: 1.}");
+    assert_eq!(dotted.value["note"].as_f64(), Some(1.0));
+    assert!(
+        dotted
+            .rewrites
+            .iter()
+            .any(|item| item.detail == "filled a trailing decimal dot"),
+        "{:?}",
+        dotted.rewrites
+    );
+    assert_eq!(note("{note: 0}").value["note"], 0);
+    assert_eq!(note("{note: 0.5}").value["note"].as_f64(), Some(0.5));
+
+    let kept = normalize(&json!("01"), &json!({"type": "integer"})).expect("01");
+    assert_eq!(kept.value, "01");
+    assert!(kept.value.as_str().is_some());
+
+    let count = json!({
+        "type": "object",
+        "properties": {"count": {"type": "integer"}}
+    });
+    assert!(
+        repair_args(&RepairRequest::new("tool", "{count: 01}", Some(&count))).is_err(),
+        "leading zero must not become an integer"
+    );
+
+    let command_int = json!({
+        "type": "object",
+        "properties": {"command": {"type": "integer"}}
+    });
+    let command_str = json!({
+        "type": "object",
+        "properties": {"command": {"type": "string"}}
+    });
+    assert_eq!(
+        repair_args(&RepairRequest::new(
+            "tool",
+            "{command: 0x10}",
+            Some(&command_int)
+        ))
+        .expect("hex")
+        .value["command"],
+        16
+    );
+    assert_eq!(
+        repair_args(&RepairRequest::new(
+            "tool",
+            "{command: 0x10}",
+            Some(&command_str)
+        ))
+        .expect("hex text")
+        .value["command"],
+        "0x10"
+    );
+}
+
+fn broken_number_phrase(valid: &str, broken: &str) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {"note": {"type": "string"}}
+    });
+    let raw = format!("{{note: {valid}}}");
+    match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+        Ok(repaired)
+            if repaired.value["note"].is_number() && repaired.value["note"].as_str().is_none() => {}
+        other => return Some(format!("{raw} -> {other:?}")),
+    }
+    let raw = format!("{{note: {broken}}}");
+    match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+        Ok(repaired) if repaired.value["note"].as_str() == Some(broken) => None,
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_broken_number_is_a_string_phrase(
+        n in 1i32..30,
+        sign in "[+-]",
+        exp in 0i32..6,
+        k in 1i32..9,
+        which in 0u8..3,
+    ) {
+        let valid = format!("{n}e{sign}{exp}");
+        let broken = match which {
+            0 => format!("1.2.{k}"),
+            1 => format!("{n}-{k}"),
+            _ => format!("0{k}"),
+        };
+        prop_assert_eq!(broken_number_phrase(&valid, &broken), None);
+    }
+}
+
+fn repaired_string(raw: &str) -> String {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => value
+            .as_str()
+            .unwrap_or_else(|| panic!("{raw} -> {value}"))
+            .to_string(),
+        other => panic!("{raw} -> {other:?}"),
+    }
+}
+
+#[test]
+fn a_doubled_backslash_in_triple_quotes_stays_a_letter() {
+    let text = repaired_string(r#""""C:\temp\file""""#);
+    assert_eq!(text, "C:\\temp\\file");
+    assert_eq!(
+        text.chars().map(u32::from).collect::<Vec<_>>(),
+        vec![67, 58, 92, 116, 101, 109, 112, 92, 102, 105, 108, 101]
+    );
+    let temp = repaired_string(r#""""C:\\temp""""#);
+    assert_eq!(temp, "C:\\temp");
+    assert!(!temp.contains('\t'));
+    let word = repaired_string(r#""""C:\\new""""#);
+    assert_eq!(word, "C:\\new");
+    assert!(!word.contains('\n'));
+    assert_eq!(repaired_string(r#""""hello\tworld""""#), "hello\tworld");
+    let backspace = repaired_string(r#""""pre\\bpost""""#);
+    assert_eq!(backspace, "pre\\bpost");
+    assert!(!backspace.contains('\u{0008}'));
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_doubled_backslash_before_a_control_letter_stays_a_letter(letter in "[ntrbf]") {
+        let control = match letter.as_str() {
+            "n" => "\n",
+            "t" => "\t",
+            "r" => "\r",
+            "b" => "\u{0008}",
+            "f" => "\u{000c}",
+            _ => "",
+        };
+        prop_assert_ne!(control, "");
+        let raw = format!(r#"{{"content": """pre\\{letter}post"""}}"#);
+        let expected = format!("pre\\{letter}post");
+        prop_assert_ne!(&expected, &format!("pre{control}post"));
+        prop_assert_eq!(triple_quote_reason(&raw, &expected), None);
+    }
+}
+
+#[test]
+fn a_boolean_digit_does_not_win_over_integer() {
+    for types in [json!(["boolean", "integer"]), json!(["integer", "boolean"])] {
+        let schema = json!({"type": types});
+        let one = normalize(&json!("1"), &schema).expect("1");
+        assert_eq!(one.value, 1, "{types}");
+        assert!(
+            one.rewrites
+                .iter()
+                .any(|item| item.detail == "integer string 1"),
+            "{types} {:?}",
+            one.rewrites
+        );
+        let zero = normalize(&json!("0"), &schema).expect("0");
+        assert_eq!(zero.value, 0, "{types}");
+        assert!(
+            zero.rewrites
+                .iter()
+                .any(|item| item.detail == "integer string 0"),
+            "{types} {:?}",
+            zero.rewrites
+        );
+        assert_eq!(normalize(&json!("2"), &schema).expect("2").value, 2);
+        let yes = normalize(&json!("yes"), &schema).expect("yes");
+        assert_eq!(yes.value, true);
+        assert!(
+            yes.rewrites
+                .iter()
+                .any(|item| item.detail == "boolean string yes"),
+            "{:?}",
+            yes.rewrites
+        );
+    }
+    let boolean = json!({"type": "boolean"});
+    let one = normalize(&json!("1"), &boolean).expect("boolean 1");
+    assert_eq!(one.value, true);
+    assert!(
+        one.rewrites
+            .iter()
+            .any(|item| item.detail == "boolean string 1"),
+        "{:?}",
+        one.rewrites
+    );
+    let zero = normalize(&json!("0"), &boolean).expect("boolean 0");
+    assert_eq!(zero.value, false);
+    assert!(
+        zero.rewrites
+            .iter()
+            .any(|item| item.detail == "boolean string 0"),
+        "{:?}",
+        zero.rewrites
+    );
+    let branch = json!({
+        "anyOf": [{"type": "integer"}, {"type": "boolean"}]
+    });
+    let one = normalize(&json!("1"), &branch).expect("anyOf 1");
+    assert_eq!(one.value, "1");
+    assert!(one.rewrites.is_empty(), "{:?}", one.rewrites);
+    let zero = normalize(&json!("0"), &branch).expect("anyOf 0");
+    assert_eq!(zero.value, "0");
+    assert!(zero.rewrites.is_empty(), "{:?}", zero.rewrites);
+
+    let number = json!({"type": ["number", "boolean"]});
+    let zero = normalize(&json!("0"), &number).expect("number 0");
+    assert_eq!(zero.value, 0);
+    assert!(!zero.value.is_boolean());
+    assert!(
+        zero.rewrites
+            .iter()
+            .any(|item| item.detail == "number string 0"),
+        "{:?}",
+        zero.rewrites
+    );
+    let one = normalize(&json!("1"), &number).expect("number 1");
+    assert_eq!(one.value.as_f64(), Some(1.0));
+    assert!(
+        one.rewrites
+            .iter()
+            .any(|item| item.detail == "number string 1"),
+        "{:?}",
+        one.rewrites
+    );
+    let with_string = json!({"type": ["string", "boolean", "integer"]});
+    let kept = normalize(&json!("1"), &with_string).expect("string union");
+    assert_eq!(kept.value, "1");
+    assert!(kept.rewrites.is_empty(), "{:?}", kept.rewrites);
+}
+
+#[test]
+fn a_repeated_spelling_is_one_enum_member() {
+    let repeated = json!({
+        "type": "string",
+        "const": "list",
+        "enum": ["list"]
+    });
+    let repaired = normalize(&json!("LIST"), &repeated).expect("const");
+    assert_eq!(repaired.value, "list");
+    assert!(
+        repaired
+            .rewrites
+            .iter()
+            .any(|item| item.detail == "enum list"),
+        "{:?}",
+        repaired.rewrites
+    );
+
+    let twice = json!({"type": "string", "enum": ["list", "list"]});
+    assert_eq!(
+        normalize(&json!("LIST"), &twice).expect("twice").value,
+        "list"
+    );
+
+    let mixed = json!({"type": "string", "enum": ["list", "List"]});
+    let repaired = normalize(&json!("LIST"), &mixed).expect("mixed");
+    assert_eq!(repaired.value, "LIST");
+    assert!(repaired.rewrites.is_empty(), "{:?}", repaired.rewrites);
+
+    let both = json!({
+        "type": "string",
+        "const": "list",
+        "enum": ["list", "List"]
+    });
+    let repaired = normalize(&json!("LIST"), &both).expect("const and two spellings");
+    assert_eq!(repaired.value, "LIST");
+    assert!(repaired.rewrites.is_empty(), "{:?}", repaired.rewrites);
+
+    let same = json!({"type": "string", "enum": ["List", "List"]});
+    let repaired = normalize(&json!("list"), &same).expect("List");
+    assert_eq!(repaired.value, "List");
+    assert!(
+        repaired
+            .rewrites
+            .iter()
+            .any(|item| item.detail == "enum List"),
+        "{:?}",
+        repaired.rewrites
+    );
+}
+
+fn prepared_field(schema: &Value, raw: &str, key: &str, expected: &Value) -> Result<(), String> {
+    match repair_args(&RepairRequest::new("tool", raw, Some(schema))) {
+        Ok(repaired) if repaired.value.get(key) == Some(expected) => Ok(()),
+        other => Err(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn a_tool_wrapper_prepares_a_phrase_and_an_integer_suffix() {
+    let inner = json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let wrappers = [
+        inner.clone(),
+        json!({"type": "function", "function": {"name": "t", "parameters": inner}}),
+        json!({"type": "function", "name": "t", "parameters": inner}),
+        json!({"name": "t", "input_schema": inner}),
+        json!({"name": "t", "inputSchema": inner}),
+        json!({"name": "t", "description": "d", "parameters": inner}),
+        json!({"$defs": {"Args": inner}, "$ref": "#/$defs/Args"}),
+        json!({"definitions": {"Args": inner}, "$ref": "#/definitions/Args"}),
+    ];
+    for schema in &wrappers {
+        assert_eq!(
+            prepared_field(schema, "{command: echo hi}", "command", &json!("echo hi")),
+            Ok(()),
+            "{schema}"
+        );
+        assert_eq!(
+            prepared_field(schema, "{timeout: 3s}", "timeout", &json!(3)),
+            Ok(()),
+            "{schema}"
+        );
+    }
+}
+
+#[test]
+fn a_remote_ref_is_not_fetched() {
+    let schema = json!({"$ref": "https://example.com/s.json"});
+    let err = repair_args(&RepairRequest::new("", r#"{"a":1}"#, Some(&schema)))
+        .expect_err("empty tool name");
+    assert_eq!(err.to_string(), "remote ref was not evaluated");
+    assert!(matches!(err, RepairError::Ambiguous(_)));
+    assert!(!err.to_string().contains("example.com"));
+    let err = repair_args(&RepairRequest::new("tool", "{timeout: 3s}", Some(&schema)))
+        .expect_err("named");
+    assert_eq!(err.to_string(), "tool 'tool': remote ref was not evaluated");
+    assert!(!err.to_string().contains("expected , or }"));
+    assert!(!err.to_string().contains("example.com"));
+}
+
+#[test]
+fn a_remote_ref_inside_examples_still_prepares() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"timeout": {"type": "integer"}},
+        "examples": [{"$ref": "https://example.com/s.json"}]
+    });
+    let repaired =
+        repair_args(&RepairRequest::new("tool", "{timeout: 3s}", Some(&schema))).expect("examples");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
+fn a_property_ref_strips_the_integer_suffix() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"timeout": {"$ref": "#/$defs/Secs"}},
+        "$defs": {"Secs": {"type": "integer"}}
+    });
+    let repaired = repair_args(&RepairRequest::new("tool", "{timeout: 3s}", Some(&schema)))
+        .expect("property ref");
+    assert_eq!(repaired.value["timeout"], 3);
 }

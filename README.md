@@ -119,7 +119,7 @@ fn main() {
 
 `{"n": "5"}` with an integer property `n` becomes `{"n": 5}`. The rewrite kind is `NumberString`, the note is `integer string 5`, and the pointer is `/n`.
 
-A string enum folds ASCII case when exactly one member matches, and two members that differ only by case stay unchanged. `yes` and `1` become true, and `no` and `0` become false, when the schema type is boolean and does not also allow string. A trailing `s` on an integer token is seconds, so `3s` and `"30s"` become those integers when the schema type is integer and does not also allow string.
+A string enum folds ASCII case when one distinct spelling matches. The same spelling listed twice is still one spelling. Two spellings that differ only by case stay unchanged. `yes` and `no` become true and false when the schema type is boolean and does not also allow string. `1` and `0` do that only when the type list does not also include `integer` or `number`. A list that includes both boolean and integer turns `"1"` into the integer `1` only when that list does not also allow string. `["string", "boolean", "integer"]` keeps `"1"`. A trailing `s` on an integer token is seconds, so `3s` and `"30s"` become those integers when the schema type is integer and does not also allow string.
 
 ## Path names and aliases
 

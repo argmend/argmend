@@ -4148,7 +4148,10 @@ fn coerce(value: &Value, schema: &Value, rewrites: &mut Vec<Rewrite>) -> Value {
         ));
         return Value::Null;
     }
+    let digit_is_numeric =
+        matches!(text, "0" | "1") && (types.contains(&"integer") || types.contains(&"number"));
     if types.contains(&"boolean")
+        && !digit_is_numeric
         && let Some((word, bit)) = boolean_word(text)
     {
         rewrites.push(rewrite(
@@ -4373,8 +4376,8 @@ fn one_ascii_case_member(schema: &Value, text: &str) -> Option<String> {
         if !word.eq_ignore_ascii_case(text) {
             return true;
         }
-        if matched.is_some() {
-            return false;
+        if let Some(existing) = &matched {
+            return existing == word;
         }
         matched = Some(word.to_string());
         true

@@ -1005,8 +1005,9 @@ fn colon_needed(chars: &[char], index: usize) -> bool {
 
 /// Wrap bare (unquoted) object keys in double quotes.
 ///
-/// A bare key is a sequence of `[a-zA-Z_][a-zA-Z0-9_]*` immediately
-/// followed by `:` (with optional whitespace) while not inside a string.
+/// A leading `$` is one key. `-`, `.`, and an apostrophe (`'` or U+2019)
+/// continue the word only between parts, matching `bare_word_end`, and
+/// only when `:` follows. The key is not inside a string.
 pub(crate) fn quote_bare_keys(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     let chars: Vec<char> = s.chars().collect();
@@ -1138,15 +1139,24 @@ pub(crate) fn fix_triple_quotes(s: &str) -> String {
             let mut index = 0;
             while index < chars.len() {
                 let ch = chars[index];
-                if ch == '\\' && matches!(chars.get(index + 1), Some('n' | 't' | 'r' | 'b' | 'f')) {
-                    out.push('\\');
-                    out.push(chars[index + 1]);
-                    index += 2;
+                if ch == '\\' {
+                    if chars.get(index + 1) == Some(&'\\') {
+                        out.push_str("\\\\");
+                        index += 2;
+                        continue;
+                    }
+                    if matches!(chars.get(index + 1), Some('n' | 't' | 'r' | 'b' | 'f')) {
+                        out.push('\\');
+                        out.push(chars[index + 1]);
+                        index += 2;
+                        continue;
+                    }
+                    out.push_str("\\\\");
+                    index += 1;
                     continue;
                 }
                 match ch {
                     '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
                     '\n' => out.push_str("\\n"),
                     '\r' => out.push_str("\\r"),
                     '\t' => out.push_str("\\t"),
@@ -1515,33 +1525,28 @@ fn brace_after_escaped_quote_closes(chars: &[char], brace: usize, later: &mut La
     }
 }
 
-/// `"name"` or `"_n"` with optional ASCII spaces, then `:`.
+/// `"name"`, `"_n"`, `"content-type"`, `"file.path"`, or `"owner's"`,
+/// with optional ASCII spaces, then `:`. A leading `$` is not a key.
 fn quote_starts_key(chars: &[char], quote: usize) -> bool {
     if chars.get(quote) != Some(&'"') {
         return false;
     }
-    let mut index = quote + 1;
+    let index = quote + 1;
     let Some(first) = chars.get(index).copied() else {
         return false;
     };
     if !(first.is_ascii_alphabetic() || first == '_') {
         return false;
     }
-    index += 1;
-    while chars
-        .get(index)
-        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-    {
-        index += 1;
-    }
-    if chars.get(index) != Some(&'"') {
+    let end = bare_word_end(chars, index);
+    if chars.get(end) != Some(&'"') {
         return false;
     }
-    index += 1;
-    while chars.get(index).is_some_and(|ch| ch.is_ascii_whitespace()) {
-        index += 1;
+    let mut after = end + 1;
+    while chars.get(after).is_some_and(|ch| ch.is_ascii_whitespace()) {
+        after += 1;
     }
-    chars.get(index) == Some(&':')
+    chars.get(after) == Some(&':')
 }
 
 fn could_be_path_prefix(body: &[char]) -> bool {
@@ -3524,19 +3529,20 @@ fn is_word_apostrophe(ch: char) -> bool {
     ch == '\'' || ch == '\u{2019}'
 }
 
-fn bare_word_end(chars: &[char], start: usize) -> usize {
+fn bare_word_end_by(len: usize, at: impl Fn(usize) -> Option<char>, start: usize) -> usize {
     let mut index = start + 1;
-    let len = chars.len();
-    while index < len && (chars[index].is_alphanumeric() || chars[index] == '_') {
+    while index < len && at(index).is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
         index += 1;
     }
     loop {
+        let connector = at(index);
+        let next = at(index + 1);
         if index + 1 < len
-            && (chars[index] == '-' || chars[index] == '.' || is_word_apostrophe(chars[index]))
-            && (chars[index + 1].is_alphanumeric() || chars[index + 1] == '_')
+            && connector.is_some_and(|ch| ch == '-' || ch == '.' || is_word_apostrophe(ch))
+            && next.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
         {
             index += 1;
-            while index < len && (chars[index].is_alphanumeric() || chars[index] == '_') {
+            while index < len && at(index).is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
                 index += 1;
             }
         } else {
@@ -3544,6 +3550,10 @@ fn bare_word_end(chars: &[char], start: usize) -> usize {
         }
     }
     index
+}
+
+fn bare_word_end(chars: &[char], start: usize) -> usize {
+    bare_word_end_by(chars.len(), |index| chars.get(index).copied(), start)
 }
 
 fn value_position(chars: &[char], index: usize) -> bool {
@@ -4254,15 +4264,16 @@ fn read_property_key(text: &str) -> Option<KeySplit<'_>> {
         }
         return None;
     }
-    let end = text
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .unwrap_or(text.len());
-    if end == 0 {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let (_, first) = chars.first().copied()?;
+    if !(first == '$' || first.is_alphabetic() || first == '_') {
         return None;
     }
+    let end = bare_word_end_by(chars.len(), |at| chars.get(at).map(|pair| pair.1), 0);
+    let byte_end = chars.get(end).map(|pair| pair.0).unwrap_or(text.len());
     Some(KeySplit {
-        name: text[..end].to_string(),
-        rest: &text[end..],
+        name: text[..byte_end].to_string(),
+        rest: &text[byte_end..],
     })
 }
 
@@ -4481,12 +4492,48 @@ fn balanced_container_len(value: &str) -> usize {
 
 fn number_token_len(value: &str) -> usize {
     let bytes = value.as_bytes();
-    let mut index = usize::from(bytes.first() == Some(&b'-') || bytes.first() == Some(&b'+'));
-    while index < bytes.len()
-        && (bytes[index].is_ascii_digit()
-            || matches!(bytes[index], b'.' | b'e' | b'E' | b'+' | b'-'))
-    {
+    let mut index = 0usize;
+    if bytes.first() == Some(&b'-') {
+        index = 1;
+    }
+    if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+        // "-" alone still consumes the sign so copy_one_value advances.
+        return index;
+    }
+    if bytes[index] == b'0' {
         index += 1;
+    } else {
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+    }
+    if bytes.get(index) == Some(&b'.') {
+        let after = index + 1;
+        if bytes.get(after).is_some_and(u8::is_ascii_digit) {
+            index = after + 1;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+        } else if after == bytes.len()
+            || bytes[after].is_ascii_whitespace()
+            || matches!(bytes[after], b',' | b'}' | b']')
+        {
+            // "1." is the token fill_trailing_decimal_dot turns into "1.0".
+            index = after;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        let mut exp = index + 1;
+        if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+            exp += 1;
+        }
+        if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+            exp += 1;
+            while exp < bytes.len() && bytes[exp].is_ascii_digit() {
+                exp += 1;
+            }
+            index = exp;
+        }
     }
     index
 }
@@ -4560,14 +4607,14 @@ fn key_starts_at(chars: &[(usize, char)], index: usize) -> bool {
     }
     if index > 0 {
         let prev = chars[index - 1].1;
-        if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '-' | '\\' | '/' | '.' | ':') {
+        if prev.is_ascii_alphanumeric()
+            || matches!(prev, '_' | '-' | '\\' | '/' | '.' | ':')
+            || is_word_apostrophe(prev)
+        {
             return false;
         }
     }
-    let mut end = index;
-    while end < chars.len() && (chars[end].1.is_ascii_alphanumeric() || chars[end].1 == '_') {
-        end += 1;
-    }
+    let end = bare_word_end_by(chars.len(), |at| chars.get(at).map(|pair| pair.1), index);
     let word: String = chars[index..end].iter().map(|(_, ch)| *ch).collect();
     let mut colon = end;
     while colon < chars.len() && chars[colon].1.is_ascii_whitespace() {
@@ -5884,6 +5931,35 @@ mod tests {
     }
 
     #[test]
+    fn fix_triple_quotes_keeps_a_pair() {
+        let parsed = |input: &str| -> String {
+            let out = fix_triple_quotes(input);
+            let value: serde_json::Value =
+                serde_json::from_str(&out).unwrap_or_else(|err| panic!("{input} -> {out} ({err})"));
+            value
+                .as_str()
+                .unwrap_or_else(|| panic!("{input} -> {value}"))
+                .to_string()
+        };
+        let single = parsed(r#""""C:\temp\file""""#);
+        assert_eq!(single, "C:\temp\u{000c}ile");
+        assert_eq!(
+            single.chars().map(u32::from).collect::<Vec<_>>(),
+            vec![67, 58, 9, 101, 109, 112, 12, 105, 108, 101]
+        );
+        let temp = parsed(r#""""C:\\temp""""#);
+        assert_eq!(temp, "C:\\temp");
+        assert!(!temp.contains('\t'));
+        let word = parsed(r#""""C:\\new""""#);
+        assert_eq!(word, "C:\\new");
+        assert!(!word.contains('\n'));
+        let backspace = parsed(r#""""pre\\bpost""""#);
+        assert_eq!(backspace, "pre\\bpost");
+        assert!(!backspace.contains('\u{0008}'));
+        assert_eq!(parsed(r#""""hello\tworld""""#), "hello\tworld");
+    }
+
+    #[test]
     fn fix_triple_quotes_with_embedded_double_quotes() {
         let input = r#"{"content": """say "hi" please"""}"#;
         let out = fix_triple_quotes(input);
@@ -5902,6 +5978,26 @@ mod tests {
         let input = r#"{"content": "normal string"}"#;
         let out = fix_triple_quotes(input);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn number_token_len_is_one_json_number() {
+        assert_eq!(
+            super::number_token_len("1.2.3"),
+            super::number_token_len("1.2")
+        );
+        assert_eq!(super::number_token_len("1-2"), super::number_token_len("1"));
+        assert_eq!(super::number_token_len("01"), 1);
+        assert_eq!(super::number_token_len("1e-2"), "1e-2".len());
+        assert_eq!(super::number_token_len("1e+2"), "1e+2".len());
+        assert_eq!(super::number_token_len("1."), 2);
+        assert_eq!(super::number_token_len("1e"), 1);
+        assert_eq!(super::number_token_len("-"), 1);
+        assert_eq!(super::number_token_len("+12"), 0);
+        assert_eq!(
+            super::number_token_len("-1.2.3"),
+            super::number_token_len("-1.2")
+        );
     }
 
     #[test]

@@ -620,6 +620,8 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// outer object has no `type`, `properties`, or other schema keyword.
 /// A tool shape with no object schema is unfixable.
 /// Any other object is still the schema itself.
+/// The typed phrase pass and the integer `s` suffix use that same
+/// unwrapped object, after local refs are inlined.
 ///
 /// ```
 /// use argmend::{repair_args, RepairRequest};
@@ -659,8 +661,14 @@ pub fn repair_args(request: &RepairRequest<'_>) -> Result<Repaired, RepairError>
         return Ok(repaired);
     }
 
-    let prepared = request
-        .schema
+    let resolved = match request.schema {
+        Some(schema) => Some(
+            schema::schema_with_local_refs(schema).map_err(|err| named(request.tool_name, err))?,
+        ),
+        None => None,
+    };
+    let prepared = resolved
+        .as_ref()
         .map(|schema| syntax::prepare_typed_values(request.raw, schema));
     let raw = prepared.as_deref().unwrap_or(request.raw);
     let (value, mut rewrites) = match salvage_value(raw, request.options) {
