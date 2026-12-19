@@ -1005,8 +1005,9 @@ fn colon_needed(chars: &[char], index: usize) -> bool {
 
 /// Wrap bare (unquoted) object keys in double quotes.
 ///
-/// A bare key is a sequence of `[a-zA-Z_][a-zA-Z0-9_]*` immediately
-/// followed by `:` (with optional whitespace) while not inside a string.
+/// A leading `$` is one key. `-`, `.`, and an apostrophe (`'` or U+2019)
+/// continue the word only between parts, matching `bare_word_end`, and
+/// only when `:` follows. The key is not inside a string.
 pub(crate) fn quote_bare_keys(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     let chars: Vec<char> = s.chars().collect();
@@ -4254,15 +4255,16 @@ fn read_property_key(text: &str) -> Option<KeySplit<'_>> {
         }
         return None;
     }
-    let end = text
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .unwrap_or(text.len());
-    if end == 0 {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let (_, first) = chars.first().copied()?;
+    if !(first == '$' || first.is_alphabetic() || first == '_') {
         return None;
     }
+    let end = bare_word_end_by(chars.len(), |at| chars.get(at).map(|pair| pair.1), 0);
+    let byte_end = chars.get(end).map(|pair| pair.0).unwrap_or(text.len());
     Some(KeySplit {
-        name: text[..end].to_string(),
-        rest: &text[end..],
+        name: text[..byte_end].to_string(),
+        rest: &text[byte_end..],
     })
 }
 

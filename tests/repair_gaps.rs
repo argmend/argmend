@@ -2205,6 +2205,7 @@ proptest! {
         head in "[a-z]{2,4}",
         mark in "[-.']",
         tail in "[a-z]{1,4}",
+        seconds in 1u8..20,
     ) {
         let key = format!("{head}{mark}{tail}");
         prop_assume!(!matches!(
@@ -2212,5 +2213,94 @@ proptest! {
             "note" | "timeout" | "true" | "false" | "null"
         ));
         prop_assert_eq!(connector_key_visible(&key), None);
+        prop_assert_eq!(connector_key_keeps_seconds(&key, seconds), None);
     }
+}
+
+fn connector_key_keeps_seconds(key: &str, seconds: u8) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            key: {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let raw = format!("{{{key}: a.txt, timeout: {seconds}s}}");
+    let number = Value::from(seconds);
+    match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+        Ok(repaired) => {
+            if repaired.value.get(key).and_then(Value::as_str) != Some("a.txt") {
+                return Some(format!("{raw} {key} -> {}", repaired.value));
+            }
+            if repaired.value.get("timeout") != Some(&number) {
+                return Some(format!("{raw} timeout -> {}", repaired.value));
+            }
+            None
+        }
+        Err(err) => Some(format!("{raw} -> {err}")),
+    }
+}
+
+#[test]
+fn a_hyphenated_key_does_not_drop_the_later_integer() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "file-path": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{file-path: a.txt, timeout: 3s}",
+        Some(&schema),
+    ))
+    .expect("file-path");
+    assert_eq!(repaired.value["file-path"], "a.txt");
+    assert_eq!(repaired.value["timeout"], 3);
+    let dollars = json!({
+        "type": "object",
+        "properties": {"$timeout": {"type": "integer"}}
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{$timeout: 3s}",
+        Some(&dollars),
+    ))
+    .expect("$timeout");
+    assert_eq!(repaired.value["$timeout"], 3);
+    let both = json!({
+        "type": "object",
+        "properties": {
+            "$label": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{$label: hi, timeout: 3s}",
+        Some(&both),
+    ))
+    .expect("$label");
+    assert_eq!(repaired.value["$label"], "hi");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
+fn a_dotted_key_keeps_the_following_seconds() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "retry.count": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let repaired = repair_args(&RepairRequest::new(
+        "tool",
+        "{retry.count: n, timeout: 3s}",
+        Some(&schema),
+    ))
+    .expect("retry.count");
+    assert_eq!(repaired.value["retry.count"], "n");
+    assert_eq!(repaired.value["timeout"], 3);
 }
