@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use argmend::{RepairOutcome, RepairRequest, normalize, preview_args, repair_args, repair_json};
+use argmend::{
+    RepairError, RepairOutcome, RepairRequest, normalize, preview_args, repair_args, repair_json,
+};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -2600,4 +2602,83 @@ fn a_repeated_spelling_is_one_enum_member() {
         "{:?}",
         repaired.rewrites
     );
+}
+
+fn prepared_field(schema: &Value, raw: &str, key: &str, expected: &Value) -> Result<(), String> {
+    match repair_args(&RepairRequest::new("tool", raw, Some(schema))) {
+        Ok(repaired) if repaired.value.get(key) == Some(expected) => Ok(()),
+        other => Err(format!("{raw} -> {other:?}")),
+    }
+}
+
+#[test]
+fn a_tool_wrapper_prepares_a_phrase_and_an_integer_suffix() {
+    let inner = json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    });
+    let wrappers = [
+        inner.clone(),
+        json!({"type": "function", "function": {"name": "t", "parameters": inner}}),
+        json!({"type": "function", "name": "t", "parameters": inner}),
+        json!({"name": "t", "input_schema": inner}),
+        json!({"name": "t", "inputSchema": inner}),
+        json!({"name": "t", "description": "d", "parameters": inner}),
+        json!({"$defs": {"Args": inner}, "$ref": "#/$defs/Args"}),
+        json!({"definitions": {"Args": inner}, "$ref": "#/definitions/Args"}),
+    ];
+    for schema in &wrappers {
+        assert_eq!(
+            prepared_field(schema, "{command: echo hi}", "command", &json!("echo hi")),
+            Ok(()),
+            "{schema}"
+        );
+        assert_eq!(
+            prepared_field(schema, "{timeout: 3s}", "timeout", &json!(3)),
+            Ok(()),
+            "{schema}"
+        );
+    }
+}
+
+#[test]
+fn a_remote_ref_is_not_fetched() {
+    let schema = json!({"$ref": "https://example.com/s.json"});
+    let err = repair_args(&RepairRequest::new("", r#"{"a":1}"#, Some(&schema)))
+        .expect_err("empty tool name");
+    assert_eq!(err.to_string(), "remote ref was not evaluated");
+    assert!(matches!(err, RepairError::Ambiguous(_)));
+    assert!(!err.to_string().contains("example.com"));
+    let err = repair_args(&RepairRequest::new("tool", "{timeout: 3s}", Some(&schema)))
+        .expect_err("named");
+    assert_eq!(err.to_string(), "tool 'tool': remote ref was not evaluated");
+    assert!(!err.to_string().contains("expected , or }"));
+    assert!(!err.to_string().contains("example.com"));
+}
+
+#[test]
+fn a_remote_ref_inside_examples_still_prepares() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"timeout": {"type": "integer"}},
+        "examples": [{"$ref": "https://example.com/s.json"}]
+    });
+    let repaired =
+        repair_args(&RepairRequest::new("tool", "{timeout: 3s}", Some(&schema))).expect("examples");
+    assert_eq!(repaired.value["timeout"], 3);
+}
+
+#[test]
+fn a_property_ref_strips_the_integer_suffix() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"timeout": {"$ref": "#/$defs/Secs"}},
+        "$defs": {"Secs": {"type": "integer"}}
+    });
+    let repaired = repair_args(&RepairRequest::new("tool", "{timeout: 3s}", Some(&schema)))
+        .expect("property ref");
+    assert_eq!(repaired.value["timeout"], 3);
 }
