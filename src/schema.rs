@@ -2210,13 +2210,82 @@ fn base64_ok(text: &str, url: bool) -> bool {
 }
 
 fn media_type_token(text: &str) -> bool {
-    let Some((left, right)) = text.split_once('/') else {
+    let Some((left, rest)) = text.split_once('/') else {
         return false;
+    };
+    let (right, params) = match rest.find(';') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
     };
     if right.contains('/') {
         return false;
     }
-    media_type_side(left) && media_type_side(right)
+    media_type_side(left) && media_type_side(right) && media_type_parameters(params)
+}
+
+/// Zero or more `; name` or `; name=value` parameters. The value is not
+/// interpreted. An unclosed quote is not a media type.
+fn media_type_parameters(mut text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    while !text.is_empty() {
+        text = text.trim_start();
+        let Some(after) = text.strip_prefix(';') else {
+            return false;
+        };
+        text = after.trim_start();
+        let Some(name_len) = media_param_token_len(text) else {
+            return false;
+        };
+        text = &text[name_len..];
+        if let Some(after_eq) = text.strip_prefix('=') {
+            text = after_eq;
+            if text.starts_with('"') {
+                let Some(end) = quoted_param_len(text) else {
+                    return false;
+                };
+                text = &text[end..];
+            } else {
+                let Some(end) = media_param_token_len(text) else {
+                    return false;
+                };
+                text = &text[end..];
+            }
+        }
+    }
+    true
+}
+
+fn media_param_token_len(text: &str) -> Option<usize> {
+    let end = text
+        .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ';' | '='))
+        .unwrap_or(text.len());
+    if end == 0 || !media_type_side(&text[..end]) {
+        return None;
+    }
+    Some(end)
+}
+
+fn quoted_param_len(text: &str) -> Option<usize> {
+    if !text.starts_with('"') {
+        return None;
+    }
+    let mut escaped = false;
+    for (index, ch) in text.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return Some(index + ch.len_utf8());
+        }
+    }
+    None
 }
 
 fn media_type_side(text: &str) -> bool {
