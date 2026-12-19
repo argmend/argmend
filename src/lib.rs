@@ -587,6 +587,24 @@ fn blank_value(schema: Option<&Value>) -> Result<Value, RepairError> {
 /// value only when it is the whole value, and `0x` with no hex digit is
 /// text on a string property.
 ///
+/// The next key is a property of that object, or an exact `x-aliases` name
+/// of one. A colon that is not one of those keys stays in the phrase,
+/// including after a finished number or literal. A drive and `scheme://`
+/// stay in the phrase.
+///
+/// The same phrase applies to a string property nested under an object
+/// property, an array `items` schema, or a `prefixItems` position. Inside
+/// an array item, a comma or `]` ends the item, and a `word:` stays in the
+/// item. `oneOf`, `anyOf`, `allOf`, `if`, `then`, `else`, and a root array
+/// schema do not.
+///
+/// A `'` after an alphanumeric does not open a quote. A `'` followed by a
+/// letter or digit does not close one.
+///
+/// A comment the syntax pass would remove at a token boundary is removed
+/// before the phrase is quoted. A typed phrase loses a token-boundary
+/// comment that the old order kept.
+///
 /// A string property named `path`, `file`, `file_path`, `filepath`, or
 /// `path_name` keeps a Windows separator. Another string property keeps a
 /// one-letter label escape such as `Q:\nWhat`. A decoded newline in a UNC
@@ -667,14 +685,31 @@ pub fn repair_args(request: &RepairRequest<'_>) -> Result<Repaired, RepairError>
         ),
         None => None,
     };
+    let (source, stripped_comments) = if request.schema.is_some() {
+        let cleaned = syntax::strip_json_comments(request.raw);
+        let changed = cleaned != request.raw;
+        (cleaned, changed)
+    } else {
+        (request.raw.to_string(), false)
+    };
     let prepared = resolved
         .as_ref()
-        .map(|schema| syntax::prepare_typed_values(request.raw, schema));
-    let raw = prepared.as_deref().unwrap_or(request.raw);
+        .map(|schema| syntax::prepare_typed_values(&source, schema));
+    let raw = prepared.as_deref().unwrap_or(source.as_str());
     let (value, mut rewrites) = match salvage_value(raw, request.options) {
         Ok(parsed) => parsed,
         Err(err) => return Err(named(request.tool_name, err)),
     };
+    if stripped_comments {
+        rewrites.insert(
+            0,
+            Rewrite {
+                kind: RewriteKind::Syntax,
+                detail: "stripped comments".into(),
+                pointer: None,
+            },
+        );
+    }
     if let Some(schema) = request.schema {
         let normalized = schema::normalize_with(&value, schema, request.options)
             .map_err(|err| named(request.tool_name, err))?;

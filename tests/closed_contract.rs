@@ -512,3 +512,230 @@ fn the_three_switches_stay_off() {
     assert!(!options.leading_prose);
     assert!(!options.wrap_scalar);
 }
+
+fn command_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "timeout": {"type": "integer"}
+        }
+    })
+}
+
+#[test]
+fn issues_321_322_323_a_phrase_ends_at_a_schema_key() {
+    let schema = command_schema();
+    let echo = args("{command: echo hi, extra: 1}", &schema).expect("#321 echo");
+    assert_eq!(echo.value["command"], "echo hi, extra: 1");
+    assert!(echo.value.get("extra").is_none());
+
+    let number = args("{command: 1, extra: 2}", &schema).expect("#321 number");
+    assert_eq!(number.value["command"], "1, extra: 2");
+    assert!(number.value.get("extra").is_none());
+
+    let flag = args("{command: true, extra: 1}", &schema).expect("#321 true");
+    assert_eq!(flag.value["command"], "true, extra: 1");
+
+    let commit = args("{command: git commit -m fix: the bug}", &schema).expect("#321 fix");
+    assert_eq!(commit.value["command"], "git commit -m fix: the bug");
+
+    let pattern = args("{command: select-string -pattern a:b}", &schema).expect("#321 a:b");
+    assert_eq!(pattern.value["command"], "select-string -pattern a:b");
+    assert!(pattern.value.get("a").is_none());
+
+    let env = args("{command: echo $env:PATH}", &schema).expect("#321 env");
+    assert_eq!(env.value["command"], "echo $env:PATH");
+
+    let timeout = args("{command: echo hi, timeout: 3}", &schema).expect("#321 timeout");
+    assert_eq!(timeout.value["command"], "echo hi");
+    assert_eq!(timeout.value["timeout"], 3);
+
+    let drive =
+        args(r"{command: dir C:\Windows\System32, timeout: 3}", &schema).expect("#321 drive");
+    assert_eq!(drive.value["command"], "dir C:\\Windows\\System32");
+    assert_eq!(drive.value["timeout"], 3);
+
+    let url = args("{command: curl https://example.com/a, timeout: 3}", &schema).expect("#321 url");
+    assert_eq!(url.value["command"], "curl https://example.com/a");
+    assert_eq!(url.value["timeout"], 3);
+
+    let aliased = json!({
+        "type": "object",
+        "properties": {
+            "content": {"type": "string", "x-aliases": ["text"]},
+            "path": {"type": "string"},
+            "command": {"type": "string", "x-aliases": ["cmd"]}
+        }
+    });
+    let text = args("{text: hello world, path: a.rs}", &aliased).expect("#322 text");
+    assert_eq!(text.value["content"], "hello world");
+    assert_eq!(text.value["path"], "a.rs");
+    let cmd = args("{cmd: echo hi}", &aliased).expect("#322 cmd");
+    assert_eq!(cmd.value["command"], "echo hi");
+    let one = args("{cmd: echo}", &aliased).expect("#322 one word");
+    assert_eq!(one.value["command"], "echo");
+
+    let path_alias = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "x-aliases": ["file"]},
+            "content": {"type": "string"}
+        }
+    });
+    let file =
+        args(r"{file: C:\Program Files\a.rs, content: hi}", &path_alias).expect("#322 path alias");
+    assert_eq!(file.value["path"], "C:\\Program Files\\a.rs");
+    assert_eq!(file.value["content"], "hi");
+
+    let nested = json!({
+        "type": "object",
+        "properties": {
+            "meta": {
+                "type": "object",
+                "properties": {
+                    "note": {"type": "string"},
+                    "n": {"type": "integer"}
+                }
+            },
+            "pair": {
+                "type": "array",
+                "prefixItems": [{"type": "string"}, {"type": "integer"}]
+            },
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"}
+            }
+        }
+    });
+    let pair = args("{pair: [echo hi, 3]}", &nested).expect("#323 prefix");
+    assert_eq!(pair.value["pair"], json!(["echo hi", 3]));
+    let colon = args("{pair: [echo hi: there, 3]}", &nested).expect("#323 colon");
+    assert_eq!(colon.value["pair"], json!(["echo hi: there", 3]));
+    let tags = args("{tags: [echo hi, echo bye]}", &nested).expect("#323 items");
+    assert_eq!(tags.value["tags"], json!(["echo hi", "echo bye"]));
+    let meta = args("{meta: {note: see extra: 1, n: 2}}", &nested).expect("#323 nested");
+    assert_eq!(meta.value["meta"]["note"], "see extra: 1");
+    assert_eq!(meta.value["meta"]["n"], 2);
+
+    let root_items = json!({"type": "array", "items": {"type": "string"}});
+    assert!(
+        args("[echo hi, echo bye]", &root_items).is_err(),
+        "#323 a root array schema stays unfixable"
+    );
+    for (label, schema) in [
+        (
+            "oneOf",
+            json!({"oneOf": [{"properties": {"command": {"type": "string"}}}]}),
+        ),
+        (
+            "anyOf",
+            json!({"anyOf": [{"properties": {"command": {"type": "string"}}}]}),
+        ),
+        (
+            "allOf",
+            json!({"allOf": [{"properties": {"command": {"type": "string"}}}]}),
+        ),
+        (
+            "if",
+            json!({"if": {"type": "object"}, "then": {"properties": {"command": {"type": "string"}}}}),
+        ),
+        (
+            "else",
+            json!({"if": {"type": "string"}, "else": {"properties": {"command": {"type": "string"}}}}),
+        ),
+    ] {
+        assert!(
+            args("{command: echo hi}", &schema).is_err(),
+            "#323 {label} is not a phrase position"
+        );
+    }
+}
+
+#[test]
+fn issue_332_an_apostrophe_does_not_swallow_the_closer() {
+    let schema = command_schema();
+    let dont = args("{command: echo don't}", &schema).expect("#332 don't");
+    assert_eq!(dont.value["command"], "echo don't");
+    let boys = args("{command: the boys'}", &schema).expect("#332 boys");
+    assert_eq!(boys.value["command"], "the boys'");
+    let tis = args("{command: 'tis the season}", &schema).expect("#332 tis");
+    assert_eq!(tis.value["command"], "'tis the season");
+    let interior = args("{command: echo 'a}b'}", &schema).expect("#332 interior");
+    assert_eq!(interior.value["command"], "echo 'a}b'");
+    let quoted = args("{command: git commit -m 'fix: the bug'}", &schema).expect("#332 quoted");
+    assert_eq!(quoted.value["command"], "git commit -m 'fix: the bug'");
+    let title = json!({"type": "object", "properties": {"title": {"type": "string"}}});
+    let roll = args("{title: rock 'n' roll}", &title).expect("#332 roll");
+    assert_eq!(roll.value["title"], "rock 'n' roll");
+
+    match repair_json("{msg: don't}") {
+        RepairOutcome::Repaired { value, .. } => assert_eq!(value["msg"], "don't"),
+        other => panic!("#332 repair_json don't -> {other:?}"),
+    }
+    assert!(
+        matches!(
+            repair_json("{title: rock 'n' roll}"),
+            RepairOutcome::Unfixable(_)
+        ),
+        "#332 repair_json rock stays unfixable"
+    );
+    assert!(
+        matches!(
+            repair_json("{command: echo hi}"),
+            RepairOutcome::Unfixable(_)
+        ),
+        "#332 repair_json does not learn the phrase rule"
+    );
+}
+
+#[test]
+fn issue_333_a_comment_is_stripped_before_the_phrase() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "path": {"type": "string"},
+            "offset": {"type": "integer"}
+        }
+    });
+    // Today's phrase-then-strip order kept this comment inside the string.
+    let command = args("{command: echo hi // really}", &schema).expect("#333 command");
+    assert_eq!(command.value["command"], "echo hi");
+    assert!(
+        command
+            .rewrites
+            .iter()
+            .any(|item| item.detail.contains("stripped comments")),
+        "#333 {command:?}"
+    );
+
+    let slash = args("{path: a.rs, // note\noffset: 10}", &schema).expect("#333 slash");
+    assert_eq!(slash.value["path"], "a.rs");
+    assert_eq!(slash.value["offset"], 10);
+    let hash = args("{path: a.rs, # note\noffset: 10}", &schema).expect("#333 hash");
+    assert_eq!(hash.value["path"], "a.rs");
+    assert_eq!(hash.value["offset"], 10);
+    let block = args("{path: a.rs, /* note */ offset: 10}", &schema).expect("#333 block");
+    assert_eq!(block.value["path"], "a.rs");
+    assert_eq!(block.value["offset"], 10);
+
+    let url = args("{command: curl https://example.com/a}", &schema).expect("#333 url");
+    assert_eq!(url.value["command"], "curl https://example.com/a");
+    let port = args("{command: curl http://127.0.0.1:8080/a}", &schema).expect("#333 port");
+    assert!(
+        port.value["command"]
+            .as_str()
+            .is_some_and(|text| text.contains("//")),
+        "#333 // after a port stays: {}",
+        port.value["command"]
+    );
+    let glued = args("{command: a//b}", &schema).expect("#333 glued");
+    assert_eq!(glued.value["command"], "a//b");
+
+    assert_eq!(
+        repaired_json(r#"{"path":"a.rs"} // keep"#),
+        json!({"path": "a.rs"}),
+        "#333 a comment after a finished object still drops"
+    );
+}

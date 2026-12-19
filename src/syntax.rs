@@ -4170,6 +4170,9 @@ pub(crate) fn strip_json_comments(s: &str) -> String {
 
 /// Quote a string property's phrase, and drop one `s` on an integer, before
 /// the syntax stages run. `repair_json` does not call this.
+///
+/// A root schema with no `properties` map, including a root `items` or
+/// `prefixItems` schema, is returned unchanged.
 pub(crate) fn prepare_typed_values(raw: &str, schema: &Value) -> String {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return raw.to_string();
@@ -4178,23 +4181,44 @@ pub(crate) fn prepare_typed_values(raw: &str, schema: &Value) -> String {
         return raw.to_string();
     };
     let (prefix, body) = raw.split_at(start);
-    let rewritten = rewrite_typed_object(body, properties);
-    format!("{prefix}{rewritten}")
+    let (rewritten, tail) = rewrite_typed_object_span(body, properties, 0);
+    format!("{prefix}{rewritten}{tail}")
 }
 
-fn rewrite_typed_object(raw: &str, properties: &serde_json::Map<String, Value>) -> String {
+/// Where a typed string phrase ends.
+#[derive(Clone, Copy)]
+enum PhraseEnd<'a> {
+    /// End on a property name or an exact `x-aliases` string.
+    Object(&'a HashSet<&'a str>),
+    /// End on a comma or `]` at depth 0. A `word:` stays in the item.
+    ArrayItem,
+}
+
+fn rewrite_typed_object_span<'a>(
+    raw: &'a str,
+    properties: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> (String, &'a str) {
     if !raw.starts_with('{') {
-        return raw.to_string();
+        return (raw.to_string(), "");
     }
+    if depth >= super::schema::NORMALIZE_DEPTH_LIMIT {
+        let end = balanced_container_len(raw);
+        return (raw[..end].to_string(), &raw[end..]);
+    }
+    let keys = property_key_set(properties);
     let mut out = String::from("{");
     let mut rest = &raw[1..];
     loop {
         let skipped = rest.len() - rest.trim_start().len();
         out.push_str(&rest[..skipped]);
         rest = rest.trim_start();
-        if rest.is_empty() || rest.starts_with('}') {
-            out.push_str(rest);
-            break;
+        if rest.is_empty() {
+            return (out, rest);
+        }
+        if let Some(after) = rest.strip_prefix('}') {
+            out.push('}');
+            return (out, after);
         }
         if rest.starts_with(',') {
             out.push(',');
@@ -4203,7 +4227,7 @@ fn rewrite_typed_object(raw: &str, properties: &serde_json::Map<String, Value>) 
         }
         let Some(split) = read_property_key(rest) else {
             out.push_str(rest);
-            break;
+            return (out, "");
         };
         let consumed = rest.len() - split.rest.len();
         out.push_str(&rest[..consumed]);
@@ -4213,28 +4237,133 @@ fn rewrite_typed_object(raw: &str, properties: &serde_json::Map<String, Value>) 
         rest = rest.trim_start();
         if !rest.starts_with(':') {
             out.push_str(rest);
-            break;
+            return (out, "");
         }
         out.push(':');
         rest = &rest[1..];
         let skipped = rest.len() - rest.trim_start().len();
         out.push_str(&rest[..skipped]);
         rest = rest.trim_start();
-        let types = properties
-            .get(&split.name)
-            .map(property_type_names)
-            .unwrap_or_default();
-        let (written, next) = if string_phrase_property(&types) {
-            take_string_phrase(rest)
-        } else if integer_seconds_property(&types) {
-            take_integer_seconds(rest)
-        } else {
-            copy_one_value(rest)
-        };
+        let schema = property_for_name(properties, &split.name);
+        let (written, next) = write_typed_value(rest, schema, PhraseEnd::Object(&keys), depth);
         out.push_str(&written);
         rest = next;
     }
-    out
+}
+
+fn property_key_set(properties: &serde_json::Map<String, Value>) -> HashSet<&str> {
+    let mut keys = HashSet::new();
+    for (name, schema) in properties {
+        keys.insert(name.as_str());
+        let Some(aliases) = schema.get("x-aliases").and_then(Value::as_array) else {
+            continue;
+        };
+        for alias in aliases {
+            if let Some(text) = alias.as_str() {
+                keys.insert(text);
+            }
+        }
+    }
+    keys
+}
+
+fn property_for_name<'a>(
+    properties: &'a serde_json::Map<String, Value>,
+    name: &str,
+) -> Option<&'a Value> {
+    if let Some(schema) = properties.get(name) {
+        return Some(schema);
+    }
+    properties.values().find(|schema| {
+        schema
+            .get("x-aliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(name)))
+    })
+}
+
+fn write_typed_value<'a>(
+    rest: &'a str,
+    schema: Option<&Value>,
+    end: PhraseEnd<'_>,
+    depth: usize,
+) -> (String, &'a str) {
+    if let Some(schema) = schema {
+        if schema.get("properties").is_some()
+            && rest.starts_with('{')
+            && let Some(props) = schema.get("properties").and_then(Value::as_object)
+        {
+            return rewrite_typed_object_span(rest, props, depth + 1);
+        }
+        if rest.starts_with('[') && schema_has_items(schema) {
+            return rewrite_typed_array_span(rest, schema, depth + 1);
+        }
+        let types = property_type_names(schema);
+        if string_phrase_property(&types) {
+            return take_string_phrase(rest, end);
+        }
+        if integer_seconds_property(&types) {
+            return take_integer_seconds(rest);
+        }
+    }
+    copy_one_value(rest)
+}
+
+fn schema_has_items(schema: &Value) -> bool {
+    schema.get("items").is_some() || schema.get("prefixItems").is_some()
+}
+
+fn item_schema(schema: &Value, index: usize) -> Option<&Value> {
+    if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+        if let Some(item) = prefix.get(index) {
+            return Some(item);
+        }
+        return schema.get("items").filter(|value| value.is_object());
+    }
+    let items = schema.get("items")?;
+    if let Some(list) = items.as_array() {
+        return list.get(index);
+    }
+    items.as_object().map(|_| items)
+}
+
+fn rewrite_typed_array_span<'a>(raw: &'a str, schema: &Value, depth: usize) -> (String, &'a str) {
+    if !raw.starts_with('[') {
+        return (raw.to_string(), "");
+    }
+    if depth >= super::schema::NORMALIZE_DEPTH_LIMIT {
+        let end = balanced_container_len(raw);
+        return (raw[..end].to_string(), &raw[end..]);
+    }
+    let mut out = String::from("[");
+    let mut rest = &raw[1..];
+    let mut index = 0usize;
+    loop {
+        let skipped = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..skipped]);
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return (out, "");
+        }
+        if let Some(after) = rest.strip_prefix(']') {
+            out.push(']');
+            return (out, after);
+        }
+        if rest.starts_with(',') {
+            out.push(',');
+            rest = &rest[1..];
+            continue;
+        }
+        let (written, next) = write_typed_value(
+            rest,
+            item_schema(schema, index),
+            PhraseEnd::ArrayItem,
+            depth,
+        );
+        out.push_str(&written);
+        rest = next;
+        index += 1;
+    }
 }
 
 struct KeySplit<'a> {
@@ -4296,27 +4425,35 @@ fn integer_seconds_property(types: &[&str]) -> bool {
     types.contains(&"integer") && !types.contains(&"string")
 }
 
-fn take_string_phrase(value: &str) -> (String, &str) {
+fn take_string_phrase<'a>(value: &'a str, end: PhraseEnd<'_>) -> (String, &'a str) {
     if value.starts_with("0x") || value.starts_with("0X") {
-        let end = end_before_lone_comma(value, phrase_end(value));
-        return (json_quote(value[..end].trim_end()), &value[end..]);
+        let stop = end_before_lone_comma(value, phrase_end(value, end));
+        return (json_quote(value[..stop].trim_end()), &value[stop..]);
     }
-    if starts_finished_value(value) && finished_value_is_whole(value) {
-        let end = finished_value_len(value);
-        return (value[..end].to_string(), &value[end..]);
+    if starts_finished_value(value) && finished_value_is_whole(value, end) {
+        let stop = finished_value_len(value);
+        // An opening `'` with no closer is a phrase, not a finished token.
+        // `'`tis the season}` must not swallow the object's `}`.
+        let unclosed_single = value.starts_with('\'') && !value[..stop].ends_with('\'');
+        if !unclosed_single {
+            return (value[..stop].to_string(), &value[stop..]);
+        }
     }
-    let end = phrase_end(value);
-    (json_quote(value[..end].trim_end()), &value[end..])
+    let stop = phrase_end(value, end);
+    if stop == 0 && !value.is_empty() {
+        return copy_one_value(value);
+    }
+    (json_quote(value[..stop].trim_end()), &value[stop..])
 }
 
 /// A digit, a minus then a digit, or true/false/null/True/False/None is a
 /// JSON value only when the text after it ends the value.
-fn finished_value_is_whole(value: &str) -> bool {
+fn finished_value_is_whole(value: &str, end: PhraseEnd<'_>) -> bool {
     match value.as_bytes().first() {
         Some(b'"' | b'\'' | b'{' | b'[') => true,
         _ => {
-            let end = finished_value_len(value);
-            value_remainder_is_closed(skip_ascii_space(&value[end..]))
+            let stop = finished_value_len(value);
+            value_remainder_is_closed(skip_ascii_space(&value[stop..]), end)
         }
     }
 }
@@ -4340,22 +4477,28 @@ fn skip_ascii_space(text: &str) -> &str {
     &text[index..]
 }
 
-fn value_remainder_is_closed(rest: &str) -> bool {
+fn value_remainder_is_closed(rest: &str, end: PhraseEnd<'_>) -> bool {
     if rest.is_empty() {
         return true;
     }
     match rest.as_bytes()[0] {
         b'}' | b']' => true,
-        b',' => {
-            let after = skip_ascii_space(&rest[1..]);
-            after.is_empty()
-                || matches!(after.as_bytes().first(), Some(b'}' | b']'))
-                || next_token_is_key(after)
-        }
-        _ => {
-            let chars: Vec<(usize, char)> = rest.char_indices().collect();
-            key_starts_at(&chars, 0)
-        }
+        b',' => match end {
+            PhraseEnd::ArrayItem => true,
+            PhraseEnd::Object(keys) => {
+                let after = skip_ascii_space(&rest[1..]);
+                after.is_empty()
+                    || matches!(after.as_bytes().first(), Some(b'}' | b']'))
+                    || next_token_is_key(after, keys)
+            }
+        },
+        _ => match end {
+            PhraseEnd::ArrayItem => false,
+            PhraseEnd::Object(keys) => {
+                let chars: Vec<(usize, char)> = rest.char_indices().collect();
+                key_starts_at(&chars, 0, keys)
+            }
+        },
     }
 }
 
@@ -4538,7 +4681,7 @@ fn number_token_len(value: &str) -> usize {
     index
 }
 
-fn phrase_end(value: &str) -> usize {
+fn phrase_end(value: &str, end: PhraseEnd<'_>) -> usize {
     let chars: Vec<(usize, char)> = value.char_indices().collect();
     let mut index = 0;
     let mut brace = 0i32;
@@ -4553,12 +4696,24 @@ fn phrase_end(value: &str) -> usize {
             } else if ch == '\\' && mark == '"' {
                 escaped = true;
             } else if ch == mark {
-                quote = None;
+                let next_alnum = chars
+                    .get(index + 1)
+                    .is_some_and(|(_, next)| next.is_alphanumeric());
+                if !(mark == '\'' && next_alnum) {
+                    quote = None;
+                }
+            } else if mark == '\''
+                && brace == 0
+                && bracket == 0
+                && (ch == '}' || ch == ']')
+                && !single_quote_closes_later(&chars, index)
+            {
+                return value[..byte].trim_end().len();
             }
             index += 1;
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        if ch == '"' || (ch == '\'' && !previous_is_alphanumeric(&chars, index)) {
             quote = Some(ch);
             index += 1;
             continue;
@@ -4578,10 +4733,10 @@ fn phrase_end(value: &str) -> usize {
                 }
                 bracket -= 1;
             }
-            ',' if brace == 0 && bracket == 0 && next_token_is_key(&value[byte + 1..]) => {
+            ',' if brace == 0 && bracket == 0 && comma_ends_phrase(end, &value[byte + 1..]) => {
                 return value[..byte].trim_end().len();
             }
-            _ if brace == 0 && bracket == 0 && key_starts_at(&chars, index) => {
+            _ if brace == 0 && bracket == 0 && word_ends_phrase(end, &chars, index) => {
                 return value[..byte].trim_end().len();
             }
             _ => {}
@@ -4591,13 +4746,47 @@ fn phrase_end(value: &str) -> usize {
     value.trim_end().len()
 }
 
-fn next_token_is_key(text: &str) -> bool {
-    let text = text.trim_start();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    key_starts_at(&chars, 0)
+fn previous_is_alphanumeric(chars: &[(usize, char)], index: usize) -> bool {
+    index > 0 && chars[index - 1].1.is_alphanumeric()
 }
 
-fn key_starts_at(chars: &[(usize, char)], index: usize) -> bool {
+fn single_quote_closes_later(chars: &[(usize, char)], from: usize) -> bool {
+    let mut index = from + 1;
+    while index < chars.len() {
+        if chars[index].1 == '\'' {
+            let next_alnum = chars
+                .get(index + 1)
+                .is_some_and(|(_, next)| next.is_alphanumeric());
+            if !next_alnum {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn comma_ends_phrase(end: PhraseEnd<'_>, after: &str) -> bool {
+    match end {
+        PhraseEnd::ArrayItem => true,
+        PhraseEnd::Object(keys) => next_token_is_key(after, keys),
+    }
+}
+
+fn word_ends_phrase(end: PhraseEnd<'_>, chars: &[(usize, char)], index: usize) -> bool {
+    match end {
+        PhraseEnd::ArrayItem => false,
+        PhraseEnd::Object(keys) => key_starts_at(chars, index, keys),
+    }
+}
+
+fn next_token_is_key(text: &str, keys: &HashSet<&str>) -> bool {
+    let text = text.trim_start();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    key_starts_at(&chars, 0, keys)
+}
+
+fn key_starts_at(chars: &[(usize, char)], index: usize, keys: &HashSet<&str>) -> bool {
     if index >= chars.len() {
         return false;
     }
@@ -4638,7 +4827,7 @@ fn key_starts_at(chars: &[(usize, char)], index: usize) -> bool {
     {
         return false;
     }
-    true
+    keys.contains(word.as_str())
 }
 
 fn json_quote(text: &str) -> String {
