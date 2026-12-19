@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.3](https://github.com/argmend/argmend/compare/v0.5.2...v0.5.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* accept parameters on a contentMediaType ([#345](https://github.com/argmend/argmend/issues/345)) ([17ed7b1](https://github.com/argmend/argmend/commit/17ed7b19c2bbb18ab65aeb516ac2b4a5b4ab87b3)), refs [#328](https://github.com/argmend/argmend/issues/328)
+* quote a string phrase up to the next schema key ([#344](https://github.com/argmend/argmend/issues/344)) ([22281ec](https://github.com/argmend/argmend/commit/22281ecb67055f72e81fe6d736b6972f4864cf7a)), refs [#321](https://github.com/argmend/argmend/issues/321) [#322](https://github.com/argmend/argmend/issues/322) [#323](https://github.com/argmend/argmend/issues/323) [#332](https://github.com/argmend/argmend/issues/332) [#333](https://github.com/argmend/argmend/issues/333)
+* report unevaluable propertyNames on an unchanged object ([#347](https://github.com/argmend/argmend/issues/347)) ([7533f47](https://github.com/argmend/argmend/commit/7533f4734037c2c76e12cf881303f2d443fa29ff))
+
 ## [0.5.2](https://github.com/argmend/argmend/compare/v0.5.1...v0.5.2) (2026-12-19)
 
 
