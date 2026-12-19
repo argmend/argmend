@@ -159,6 +159,9 @@ fn normalize_child(
     if let Some(reason) = property_names_pattern_refusal(schema, &next) {
         return Err(RepairError::Ambiguous(reason));
     }
+    if let Some(reason) = property_names_unevaluable_refusal(schema, &next) {
+        return Err(RepairError::Ambiguous(reason));
+    }
     if next != *value || !rewrites.is_empty() {
         if let Some(key) = changed_property_type_miss(schema, value, &next) {
             return Err(prefix_property_error(
@@ -2307,6 +2310,16 @@ fn media_type_side(text: &str) -> bool {
         }
     }
     true
+}
+
+fn property_names_unevaluable_refusal(schema: &Value, value: &Value) -> Option<String> {
+    let obj = value.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let names = schema_view(schema).get("propertyNames")?;
+    let keyword = unevaluable_name_keyword(names)?;
+    Some(format!("propertyNames {keyword} was not evaluated"))
 }
 
 fn property_names_pattern_refusal(schema: &Value, value: &Value) -> Option<String> {
