@@ -2415,3 +2415,54 @@ proptest! {
         prop_assert_eq!(broken_number_phrase(&valid, &broken), None);
     }
 }
+
+fn repaired_string(raw: &str) -> String {
+    match repair_json(raw) {
+        RepairOutcome::Repaired { value, .. } | RepairOutcome::Valid(value) => value
+            .as_str()
+            .unwrap_or_else(|| panic!("{raw} -> {value}"))
+            .to_string(),
+        other => panic!("{raw} -> {other:?}"),
+    }
+}
+
+#[test]
+fn a_doubled_backslash_in_triple_quotes_stays_a_letter() {
+    let text = repaired_string(r#""""C:\temp\file""""#);
+    assert_eq!(text, "C:\\temp\\file");
+    assert_eq!(
+        text.chars().map(u32::from).collect::<Vec<_>>(),
+        vec![67, 58, 92, 116, 101, 109, 112, 92, 102, 105, 108, 101]
+    );
+    let temp = repaired_string(r#""""C:\\temp""""#);
+    assert_eq!(temp, "C:\\temp");
+    assert!(!temp.contains('\t'));
+    let word = repaired_string(r#""""C:\\new""""#);
+    assert_eq!(word, "C:\\new");
+    assert!(!word.contains('\n'));
+    assert_eq!(repaired_string(r#""""hello\tworld""""#), "hello\tworld");
+    let backspace = repaired_string(r#""""pre\\bpost""""#);
+    assert_eq!(backspace, "pre\\bpost");
+    assert!(!backspace.contains('\u{0008}'));
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_doubled_backslash_before_a_control_letter_stays_a_letter(letter in "[ntrbf]") {
+        let control = match letter.as_str() {
+            "n" => "\n",
+            "t" => "\t",
+            "r" => "\r",
+            "b" => "\u{0008}",
+            "f" => "\u{000c}",
+            _ => "",
+        };
+        prop_assert_ne!(control, "");
+        let raw = format!(r#"{{"content": """pre\\{letter}post"""}}"#);
+        let expected = format!("pre\\{letter}post");
+        prop_assert_ne!(&expected, &format!("pre{control}post"));
+        prop_assert_eq!(triple_quote_reason(&raw, &expected), None);
+    }
+}

@@ -1139,15 +1139,24 @@ pub(crate) fn fix_triple_quotes(s: &str) -> String {
             let mut index = 0;
             while index < chars.len() {
                 let ch = chars[index];
-                if ch == '\\' && matches!(chars.get(index + 1), Some('n' | 't' | 'r' | 'b' | 'f')) {
-                    out.push('\\');
-                    out.push(chars[index + 1]);
-                    index += 2;
+                if ch == '\\' {
+                    if chars.get(index + 1) == Some(&'\\') {
+                        out.push_str("\\\\");
+                        index += 2;
+                        continue;
+                    }
+                    if matches!(chars.get(index + 1), Some('n' | 't' | 'r' | 'b' | 'f')) {
+                        out.push('\\');
+                        out.push(chars[index + 1]);
+                        index += 2;
+                        continue;
+                    }
+                    out.push_str("\\\\");
+                    index += 1;
                     continue;
                 }
                 match ch {
                     '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
                     '\n' => out.push_str("\\n"),
                     '\r' => out.push_str("\\r"),
                     '\t' => out.push_str("\\t"),
@@ -5919,6 +5928,35 @@ mod tests {
         let out = fix_triple_quotes(input);
         let value: serde_json::Value = serde_json::from_str(&out).expect("parse");
         assert_eq!(value["content"], "hello\nworld");
+    }
+
+    #[test]
+    fn fix_triple_quotes_keeps_a_pair() {
+        let parsed = |input: &str| -> String {
+            let out = fix_triple_quotes(input);
+            let value: serde_json::Value =
+                serde_json::from_str(&out).unwrap_or_else(|err| panic!("{input} -> {out} ({err})"));
+            value
+                .as_str()
+                .unwrap_or_else(|| panic!("{input} -> {value}"))
+                .to_string()
+        };
+        let single = parsed(r#""""C:\temp\file""""#);
+        assert_eq!(single, "C:\temp\u{000c}ile");
+        assert_eq!(
+            single.chars().map(u32::from).collect::<Vec<_>>(),
+            vec![67, 58, 9, 101, 109, 112, 12, 105, 108, 101]
+        );
+        let temp = parsed(r#""""C:\\temp""""#);
+        assert_eq!(temp, "C:\\temp");
+        assert!(!temp.contains('\t'));
+        let word = parsed(r#""""C:\\new""""#);
+        assert_eq!(word, "C:\\new");
+        assert!(!word.contains('\n'));
+        let backspace = parsed(r#""""pre\\bpost""""#);
+        assert_eq!(backspace, "pre\\bpost");
+        assert!(!backspace.contains('\u{0008}'));
+        assert_eq!(parsed(r#""""hello\tworld""""#), "hello\tworld");
     }
 
     #[test]
