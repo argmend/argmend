@@ -4483,12 +4483,48 @@ fn balanced_container_len(value: &str) -> usize {
 
 fn number_token_len(value: &str) -> usize {
     let bytes = value.as_bytes();
-    let mut index = usize::from(bytes.first() == Some(&b'-') || bytes.first() == Some(&b'+'));
-    while index < bytes.len()
-        && (bytes[index].is_ascii_digit()
-            || matches!(bytes[index], b'.' | b'e' | b'E' | b'+' | b'-'))
-    {
+    let mut index = 0usize;
+    if bytes.first() == Some(&b'-') {
+        index = 1;
+    }
+    if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+        // "-" alone still consumes the sign so copy_one_value advances.
+        return index;
+    }
+    if bytes[index] == b'0' {
         index += 1;
+    } else {
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+    }
+    if bytes.get(index) == Some(&b'.') {
+        let after = index + 1;
+        if bytes.get(after).is_some_and(u8::is_ascii_digit) {
+            index = after + 1;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+        } else if after == bytes.len()
+            || bytes[after].is_ascii_whitespace()
+            || matches!(bytes[after], b',' | b'}' | b']')
+        {
+            // "1." is the token fill_trailing_decimal_dot turns into "1.0".
+            index = after;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        let mut exp = index + 1;
+        if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+            exp += 1;
+        }
+        if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+            exp += 1;
+            while exp < bytes.len() && bytes[exp].is_ascii_digit() {
+                exp += 1;
+            }
+            index = exp;
+        }
     }
     index
 }
@@ -5904,6 +5940,20 @@ mod tests {
         let input = r#"{"content": "normal string"}"#;
         let out = fix_triple_quotes(input);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn number_token_len_is_one_json_number() {
+        assert_eq!(
+            super::number_token_len("1.2.3"),
+            super::number_token_len("1.2")
+        );
+        assert_eq!(super::number_token_len("1-2"), super::number_token_len("1"));
+        assert_eq!(super::number_token_len("01"), 1);
+        assert_eq!(super::number_token_len("1e-2"), "1e-2".len());
+        assert_eq!(super::number_token_len("1e+2"), "1e+2".len());
+        assert_eq!(super::number_token_len("1."), 2);
+        assert_eq!(super::number_token_len("1e"), 1);
     }
 
     #[test]

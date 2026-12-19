@@ -2304,3 +2304,114 @@ fn a_dotted_key_keeps_the_following_seconds() {
     assert_eq!(repaired.value["retry.count"], "n");
     assert_eq!(repaired.value["timeout"], 3);
 }
+
+#[test]
+fn a_string_property_quotes_a_non_json_number() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"note": {"type": "string"}}
+    });
+    let note = |raw: &str| repair_args(&RepairRequest::new("tool", raw, Some(&schema))).expect(raw);
+    assert_eq!(note("{note: 1.2.3}").value["note"], "1.2.3");
+    assert_eq!(note("{note: 1-2}").value["note"], "1-2");
+    assert_eq!(note("{note: 01}").value["note"], "01");
+    assert_eq!(note("{note: 00}").value["note"], "00");
+    assert_eq!(note("{note: 42}").value["note"], 42);
+    let scientific = note("{note: 1e-2}");
+    assert_eq!(scientific.value["note"].as_f64(), Some(0.01));
+    assert!(scientific.value["note"].as_str().is_none());
+    assert_eq!(note("{note: 1e+2}").value["note"].as_f64(), Some(100.0));
+    let dotted = note("{note: 1.}");
+    assert_eq!(dotted.value["note"].as_f64(), Some(1.0));
+    assert!(
+        dotted
+            .rewrites
+            .iter()
+            .any(|item| item.detail == "filled a trailing decimal dot"),
+        "{:?}",
+        dotted.rewrites
+    );
+    assert_eq!(note("{note: 0}").value["note"], 0);
+    assert_eq!(note("{note: 0.5}").value["note"].as_f64(), Some(0.5));
+
+    let kept = normalize(&json!("01"), &json!({"type": "integer"})).expect("01");
+    assert_eq!(kept.value, "01");
+    assert!(kept.value.as_str().is_some());
+
+    let count = json!({
+        "type": "object",
+        "properties": {"count": {"type": "integer"}}
+    });
+    assert!(
+        repair_args(&RepairRequest::new("tool", "{count: 01}", Some(&count))).is_err(),
+        "leading zero must not become an integer"
+    );
+
+    let command_int = json!({
+        "type": "object",
+        "properties": {"command": {"type": "integer"}}
+    });
+    let command_str = json!({
+        "type": "object",
+        "properties": {"command": {"type": "string"}}
+    });
+    assert_eq!(
+        repair_args(&RepairRequest::new(
+            "tool",
+            "{command: 0x10}",
+            Some(&command_int)
+        ))
+        .expect("hex")
+        .value["command"],
+        16
+    );
+    assert_eq!(
+        repair_args(&RepairRequest::new(
+            "tool",
+            "{command: 0x10}",
+            Some(&command_str)
+        ))
+        .expect("hex text")
+        .value["command"],
+        "0x10"
+    );
+}
+
+fn broken_number_phrase(valid: &str, broken: &str) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {"note": {"type": "string"}}
+    });
+    let raw = format!("{{note: {valid}}}");
+    match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+        Ok(repaired)
+            if repaired.value["note"].is_number() && repaired.value["note"].as_str().is_none() => {}
+        other => return Some(format!("{raw} -> {other:?}")),
+    }
+    let raw = format!("{{note: {broken}}}");
+    match repair_args(&RepairRequest::new("tool", &raw, Some(&schema))) {
+        Ok(repaired) if repaired.value["note"].as_str() == Some(broken) => None,
+        other => Some(format!("{raw} -> {other:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(32))]
+
+    #[test]
+    fn a_broken_number_is_a_string_phrase(
+        n in 1i32..30,
+        sign in "[+-]",
+        exp in 0i32..6,
+        k in 1i32..9,
+        which in 0u8..3,
+    ) {
+        let valid = format!("{n}e{sign}{exp}");
+        let broken = match which {
+            0 => format!("1.2.{k}"),
+            1 => format!("{n}-{k}"),
+            _ => format!("0{k}"),
+        };
+        prop_assert_eq!(broken_number_phrase(&valid, &broken), None);
+    }
+}
